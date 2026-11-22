@@ -49,3 +49,12 @@ def test_the_report_shows_mean_std_and_the_changes():
     assert final.cell([], "official") == "n/d"
     leave = final.table([("a", [run(64.0)]), ("b", [run(60.0)])], reference=0)
     assert leave[-1].endswith("-4.0 |") and leave[-2].endswith("|  |")
+
+
+def test_the_cnn14_variants_do_not_inherit_the_beats_backbone():
+    for name in ("abl_q10_cnn14", "abl_q10_cnn14_plain"):
+        overrides = EXPERIMENTS[name][1]
+        assert "backbone" not in overrides and "layers" not in overrides  # the default Cnn14 conv_block2-4 of build_config
+        assert overrides["patchcore_target_fraction"] == 0.10 and overrides["dcase2026"]["channel"] == "ls"
+    assert EXPERIMENTS["abl_q10_cnn14"][1]["patchcore_band_banks"] and "patchcore_band_banks" not in EXPERIMENTS["abl_q10_cnn14_plain"][1]
+    assert ("abl_q10_cnn14", "patchcore", 0) in final.run_pairs(("leave",), [0])

@@ -10,7 +10,7 @@ Parts (``--parts``):
   models    the best configuration of PatchCore, PaDiM, CFA, Dinomaly and STFPM (the choices were made on the dev machines, except
             STFPM, whose two candidates are both reported: nothing was selected on the evaluation set)
   ladder    PatchCore from the Cnn14 baseline, adding one piece at a time: BEATs, banks per band, score standardisation, LS, the 10 target clips, the quota
-  leave     the best PatchCore with one piece taken away (quota, target clips, LS, standardisation, banks)
+  leave     the best PatchCore with one piece taken away (quota, target clips, LS, standardisation, banks, BEATs -> Cnn14)
 
 Every run is a process of ``run_dcase_grid.py`` (via ``run_eval.run_pair``); one that already has its scores is skipped, so the script can be
 stopped and started again. Seed 0 is the default seed and reuses the runs already made by ``run_eval.py`` (same names). The report is
@@ -67,6 +67,8 @@ def plan(dinomaly: str = "mask_tw") -> dict[str, list[tuple[str, str, str]]]:
             ("senza LS", "abl_q10_no_ls", "patchcore"),
             ("senza standardizzazione", "abl_q10_no_std", "patchcore"),
             ("senza banche per banda e senza standardizzazione", "abl_q10_no_banks_std", "patchcore"),
+            ("con Cnn14 (blocchi 2-4) al posto di BEATs, banche + std", "abl_q10_cnn14", "patchcore"),
+            ("con Cnn14 al posto di BEATs, una banca e senza std", "abl_q10_cnn14_plain", "patchcore"),
         ],
     }
 

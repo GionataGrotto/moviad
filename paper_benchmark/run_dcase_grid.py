@@ -358,6 +358,11 @@ _define("abl_q10_no_std", "PatchCore LS + per-band banks + 10% target quota, sco
         {**BEATS_LATE, "patchcore_band_banks": True, "patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
 _define("abl_q10_no_banks_std", "PatchCore LS + 10% target quota, one bank and no standardisation",
         {**BEATS_LATE, "patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
+# the best PatchCore with Cnn14 (conv_block2-4, the default backbone of build_config) in place of BEATs
+_define("abl_q10_cnn14", "PatchCore Cnn14 conv_block2-4 + LS + per-band banks + std + 10% target quota",
+        {"patchcore_band_banks": True, "patchcore_score_std": "band", "patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
+_define("abl_q10_cnn14_plain", "PatchCore Cnn14 conv_block2-4 + LS + 10% target quota, one bank and no standardisation",
+        {"patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
 _define("stfpm_beats_ls_both", "STFPM on BEATs 8,10,12 + LS, AdamW lr 1e-5, + 10 target clips",
         {**BEATS_LATE, "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
 _define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5, + 10 target clips",
