@@ -37,6 +37,8 @@ AFTER_FILES = {"patchcore": "2_after_patchcore.wav", "dinomaly": "3_after_dinoma
                "fused": "9_after_both_models_mask.wav", "patchcore+iter": "10_after_patchcore_iterative.wav",
                "dinomaly+iter": "11_after_dinomaly_iterative.wav", "audiosep": "12_after_audiosep.wav"}
 FILLS = ("cap", "replace", "sample", "nmf")
+#: an error in dB is never reported below this: a clip left untouched has an error of -200 dB that would ruin every average
+DB_FLOOR = -40.0
 #: the optional families of methods of process_example
 EXTRAS = ("adaptive", "fine", "fusion", "iterative")
 
@@ -60,7 +62,7 @@ Every method gets the same checks (the table columns below). `threshold` says wh
 * `rel0.5`: a threshold that follows the clip (halfway between the lowest and the highest value of its map).
 * `q0.95+fine`: the mask of `q0.95` restricted to the cells of the STFT that really stick out of the background (3 dB above the median
   of their frequency): the map says where, the energy of the clip says what.
-* `and`, `avg` (mask `fused`): the maps of the two models in units of their own thresholds, combined with the minimum (both must flag
+* `and`, `avg` (mask `fused`; the wav of `fused` is the `avg` one): the maps of the two models in units of their own thresholds, combined with the minimum (both must flag
   a pixel) or the mean.
 * `q0.95x3`: remove, compute the map again, remove what is still flagged (at most 3 rounds, none if the clip already scores as normal).
 * `audiosep` (only when it is installed): the source that AudioSep separates for the text of the anomaly class, subtracted from the clip.
@@ -90,7 +92,7 @@ All the files of one example share the same volume scale, so they can be compare
 
 * `metrics.csv`: one row per example, mask, threshold and filling, with every number.
 * `summary.md`: the main threshold and filling, one row per example.
-* `aggregate.md`: the mean over the examples of every mask, threshold and filling.
+* `aggregate.md`: every mask, threshold and filling over the examples (medians of the dB columns, mean recovery).
 
 How to read the columns:
 
@@ -98,6 +100,9 @@ How to read the columns:
 * `background error (dB)`: how much the rest of the clip changed, relative to the background (lower = less damage).
 * `mask area`: the share of the spectrogram that was masked.
 * `pixel AUC`, `IoU`: how well the map (or its mask) overlaps the true anomaly.
+* `recovery`: the share of the anomaly score that the removal took away, against the score of the true background (1 = the clip scores
+  like the background, 0 = like the mixture). The models rate the background inside a clip as more anomalous than the normal test clips
+  (it is quieter than they are used to), so `normal?` can stay `no` even for a perfect removal: recovery is the fairer reading.
 * `score pct`: where the anomaly score of the clip falls among the scores of the normal test clips (0 = below all of them, 1 = above all
   of them). Before the removal it should be high, after it should be low. It is given for both detectors: a mask is judged by both
   models, because a model judging the audio cleaned with its own map would be judged by construction. `normal?`: the score is below the
@@ -268,7 +273,7 @@ def removal_metrics(cleaned: torch.Tensor, mixture: torch.Tensor, anomaly: torch
     rest = residual - alpha * a
     return {"si_sdr_cleaned": si_sdr(cleaned, reference), "anomaly_left": alpha,
             "anomaly_removed_db": float(-20 * np.log10(max(abs(alpha), 1e-3))),
-            "background_error_db": float(10 * np.log10(max(float(rest @ rest), 1e-20) / float(reference @ reference)))}
+            "background_error_db": float(max(10 * np.log10(max(float(rest @ rest), 1e-20) / float(reference @ reference)), DB_FLOOR))}
 
 
 def area_threshold(anomaly_map: np.ndarray, fraction: float) -> float:
@@ -292,6 +297,17 @@ def fuse_maps(maps: dict[str, np.ndarray], taus: dict[str, float], how: str = "a
     flags it), ``avg`` = the mean. The fused map is at its threshold where it is 1."""
     stack = np.stack([normalise_map(m, taus[name]) for name, m in maps.items()])
     return stack.min(axis=0) if how == "and" else stack.mean(axis=0)
+
+
+def score_recovery(mixture_score: float, cleaned_score: float, background_score: float, min_gap: float = 0.15) -> float:
+    """The share of the anomaly score that the removal took away: 1 = the clip scores like the true background, 0 = like the mixture.
+    NaN when the mixture does not score at least ``min_gap`` (relative) above its own background (nothing to recover). The models see
+    the background inside a clip as more anomalous than the normal clips, so the percentile among the normal clips cannot reach
+    "normal" even for a perfect removal: this is measured against the background that is really in the clip."""
+    gap = mixture_score - background_score
+    if gap <= min_gap * abs(mixture_score):
+        return float("nan")
+    return float(np.clip((mixture_score - cleaned_score) / gap, -1.0, 1.5))
 
 
 def percentile_of(score: float, normal_scores: np.ndarray) -> float:
@@ -460,7 +476,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         for how in ("and", "avg"):
             fused = fuse_maps(maps, taus, how)
             add("fused", how, _fixed_apply(on_stft(maps_to_mask(torch.as_tensor(fused), 1.0))), localisation_metrics(fused, truth_mask, 1.0),
-                "fused" if how == "and" else None)
+                "fused" if how == "avg" else None)
     add("oracle", "truth", _fixed_apply(on_stft(maps_to_mask(truth, 0.5))), key="oracle")
     if separator is not None:
         add("audiosep", "text", _subtract_apply(separator, prompt), key="audiosep", fills=("subtract",))
@@ -471,14 +487,14 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         for mode in variant["fills"] or modes:
             cleaned, mask = variant["apply"](mixture, mode)
             control = variant["apply"](reference, mode)[0]
-            if save is not None and variant["key"] and mode in (main_mode, "subtract") and variant["threshold"] in (main_threshold, "truth", "and", "text", f"q{main_q:g}+fine", f"q{main_q:g}x{iterations}"):
+            if save is not None and variant["key"] and mode in (main_mode, "subtract") and variant["threshold"] in (main_threshold, "truth", "avg", "text", f"q{main_q:g}+fine", f"q{main_q:g}x{iterations}"):
                 save(variant["key"], cleaned)
             row = {"example": label, "mask": variant["mask"], "threshold": variant["threshold"], "mode": mode,
                    "mask_fraction": float(mask.mean()) if mask is not None else float("nan"),
                    "si_sdr_mixture": mixture_sdr, **removal_metrics(cleaned, mixture, anomaly)}
             row["si_sdr_gain"] = row["si_sdr_cleaned"] - mixture_sdr
             diff = control.double() - reference.double()
-            row["control_error_db"] = float(10 * np.log10(max(float(diff @ diff), 1e-20) / max(reference_energy, 1e-20)))
+            row["control_error_db"] = float(max(10 * np.log10(max(float(diff @ diff), 1e-20) / max(reference_energy, 1e-20)), DB_FLOOR))
             row.update({f"loc_{k}": v for k, v in variant["loc"].items()})
             for name, detector in detectors.items():
                 after = detector.map_and_score(cleaned)[1]
@@ -488,6 +504,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
                             f"pct_{name}_mixture": percentile_of(mixture_scores[name], detector.normal_scores),
                             f"pct_{name}_cleaned": percentile_of(after, detector.normal_scores),
                             f"pct_{name}_control": percentile_of(after_control, detector.normal_scores),
+                            f"recovery_{name}": score_recovery(mixture_scores[name], after, reference_scores[name]),
                             f"normal_{name}_cleaned": bool(after <= limits[name])})
             rows.append(row)
     return rows
@@ -604,21 +621,28 @@ def summary_table(rows: list[dict], detectors: list[str], mode: str | None = Non
 
 
 def aggregate_table(rows: list[dict], detectors: list[str]) -> str:
-    """The mean over the examples of every mask, threshold and way of filling."""
+    """Every mask, threshold and filling over the examples: medians of the dB columns (the errors are floored at -40 dB), the mean share
+    of the anomaly score that was recovered (``recovery``: 1 = like the true background; clips with nothing to recover are left out)."""
     groups: dict[tuple, list[dict]] = {}
     for r in rows:
         groups.setdefault((r["mask"], r["threshold"], r["mode"]), []).append(r)
-    header = ["mask", "threshold", "fill", "examples", "mask area", "anomaly removed (dB)", "background error (dB)", "control error (dB)", "pixel AUC", "IoU"]
-    for name in detectors:
-        header += [f"{name}: normal after"]
+    header = ["mask", "threshold", "fill", "examples", "mask area", "anomaly removed (dB, median)", "background error (dB, median)",
+              "control error (dB, median)", "pixel AUC", "IoU"]
+    header += [f"{name}: recovery" for name in detectors] + ["recovery (mean of the models)"]
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
-    mean = lambda values: float(np.nanmean([float(v) for v in values if v != ""])) if any(v != "" for v in values) else float("nan")  # noqa: E731
+
+    def stat(values, how=np.nanmean):
+        values = [float(v) for v in values if v != "" and v is not None]
+        return float(how(values)) if values and not np.all(np.isnan(values)) else float("nan")
+
     for (mask, threshold, mode), group in groups.items():
-        cells = [mask, threshold, mode, str(len(group)), f"{100 * mean([r['mask_fraction'] for r in group]):.0f}%",
-                 f"{mean([r['anomaly_removed_db'] for r in group]):.1f}", f"{mean([r['background_error_db'] for r in group]):.1f}",
-                 f"{mean([r['control_error_db'] for r in group]):.1f}", f"{mean([r.get('loc_pixel_auc', '') for r in group]):.2f}", f"{mean([r.get('loc_iou', '') for r in group]):.2f}"]
-        for name in detectors:
-            cells.append(f"{sum(bool(r[f'normal_{name}_cleaned']) for r in group)}/{len(group)}")
+        recoveries = [stat([r.get(f"recovery_{name}", "") for r in group]) for name in detectors]
+        cells = [mask, threshold, mode, str(len(group)), f"{100 * stat([r['mask_fraction'] for r in group]):.0f}%",
+                 f"{stat([r['anomaly_removed_db'] for r in group], np.nanmedian):.1f}",
+                 f"{stat([r['background_error_db'] for r in group], np.nanmedian):.1f}",
+                 f"{stat([r['control_error_db'] for r in group], np.nanmedian):.1f}",
+                 f"{stat([r.get('loc_pixel_auc', '') for r in group]):.2f}", f"{stat([r.get('loc_iou', '') for r in group]):.2f}"]
+        cells += [f"{v:.2f}" for v in recoveries] + [f"{stat(recoveries):.2f}"]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 

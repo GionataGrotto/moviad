@@ -131,6 +131,7 @@ def test_the_experiment_scores_the_cleaned_clip_with_every_detector_and_against_
     assert all(np.isfinite(r["control_error_db"]) and 0 <= r["pct_energy_control"] <= 1 for r in rows)
     assert ar.summary_table(rows, ["energy"], "replace").count(chr(10)) == 5
     assert ar.aggregate_table(rows, ["energy"]).count(chr(10)) == 9
+    assert ar.score_recovery(4.0, 2.0, 1.0) == pytest.approx(2 / 3) and np.isnan(ar.score_recovery(2.0, 1.0, 1.9))
 
 
 def _toy_detector(limit_quantile=0.99):
@@ -201,7 +202,7 @@ def test_the_removal_metrics_tell_an_untouched_clip_from_a_clean_one():
     untouched = ar.removal_metrics(mixture, mixture, tone)
     assert abs(untouched["anomaly_left"] - 1) < 1e-6 and abs(untouched["anomaly_removed_db"]) < 1e-3
     clean = ar.removal_metrics(background, mixture, tone)
-    assert clean["anomaly_removed_db"] > 40 and clean["background_error_db"] < -40
+    assert clean["anomaly_removed_db"] > 40 and clean["background_error_db"] == ar.DB_FLOOR
     half = ar.removal_metrics(background + 0.5 * tone, mixture, tone)
     assert abs(half["anomaly_removed_db"] - 6.02) < 0.1
 
