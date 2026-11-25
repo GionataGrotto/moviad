@@ -367,6 +367,10 @@ _define("stfpm_beats_ls_both", "STFPM on BEATs 8,10,12 + LS, AdamW lr 1e-5, + 10
         {**BEATS_LATE, "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
 _define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5, + 10 target clips",
         {"backbone": "BEATs", "layers": [12], "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
+# STFPM with Cnn14 (the backbone it always completed with; stfpm_ls was its best on dev) + LS + the 10 target clips:
+# the fallback row of the final table when the BEATs runs do not complete
+_define("stfpm_ls_both", "STFPM (Cnn14 conv_block2-4) on LS, + 10 target clips, tested on both domains",
+        {"dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
 
 
 def build_config(base: dict, name: str, epochs: int | None, aggregation: str = "temporal_topk_mean", suffix: str = "",

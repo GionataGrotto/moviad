@@ -50,6 +50,7 @@ def plan(dinomaly: str = "mask_tw") -> dict[str, list[tuple[str, str, str]]]:
             (f"Dinomaly (BEATs, LS, target pesati{', adattatore mask' if dinomaly == 'mask_tw' else ''})", dino, "dinomaly"),
             ("STFPM (BEATs 8,10,12, LS)", "stfpm_beats_ls_both", "stfpm"),
             ("STFPM (BEATs blocco 12, LS)", "stfpm_beats_b12_ls_both", "stfpm"),
+            ("STFPM (Cnn14 blocchi 2-4, LS)", "stfpm_ls_both", "stfpm"),
         ],
         "ladder": [
             ("0. Cnn14, canale vicino, solo source", "baseline", "patchcore"),
