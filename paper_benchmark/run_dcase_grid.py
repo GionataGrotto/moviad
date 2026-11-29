@@ -363,10 +363,11 @@ _define("abl_q10_cnn14", "PatchCore Cnn14 conv_block2-4 + LS + per-band banks + 
         {"patchcore_band_banks": True, "patchcore_score_std": "band", "patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
 _define("abl_q10_cnn14_plain", "PatchCore Cnn14 conv_block2-4 + LS + 10% target quota, one bank and no standardisation",
         {"patchcore_target_fraction": 0.10, "dcase2026": {**_BOTH, **_LS}}, {"patchcore"})
-_define("stfpm_beats_ls_both", "STFPM on BEATs 8,10,12 + LS, AdamW lr 1e-5, + 10 target clips",
-        {**BEATS_LATE, "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
-_define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5, + 10 target clips",
-        {"backbone": "BEATs", "layers": [12], "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
+# batch size 1: the student is a whole BEATs transformer trained with AdamW, and with batch 4 a 10 s clip runs out of 12 GB (CUDA OOM)
+_define("stfpm_beats_ls_both", "STFPM on BEATs 8,10,12 + LS, AdamW lr 1e-5, + 10 target clips, batch 1",
+        {**BEATS_LATE, "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "batch_size": 1, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
+_define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5, + 10 target clips, batch 1",
+        {"backbone": "BEATs", "layers": [12], "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "batch_size": 1, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
 # STFPM with Cnn14 (the backbone it always completed with; stfpm_ls was its best on dev) + LS + the 10 target clips:
 # the fallback row of the final table when the BEATs runs do not complete
 _define("stfpm_ls_both", "STFPM (Cnn14 conv_block2-4) on LS, + 10 target clips, tested on both domains",
