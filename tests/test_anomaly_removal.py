@@ -471,3 +471,48 @@ def test_the_statistics_compare_methods_example_by_example_and_choose_on_other_e
     assert chosen == {("a", "t", "sample"): 1.0} and 0.7 < unseen < 0.9 and share == 1.0  # the oracle is not a choice
     mean, low, high = report.mean_interval([0.5, 0.5, 0.5])
     assert mean == low == high == 0.5
+
+
+def test_clips_scored_in_batches_score_like_one_at_a_time():
+    detector = _toy_detector()
+    clips = [make_clip(seed=s)[s % 2] for s in range(7)]
+    maps, scores = detector.maps_and_scores(clips, batch_size=3)
+    assert maps.shape[0] == scores.shape[0] == 7
+    for clip, m, score in zip(clips, maps, scores):
+        single_map, single = detector.map_and_score(clip)
+        assert np.allclose(single_map, m, atol=1e-4) and single == pytest.approx(score, abs=1e-4)
+
+
+def test_the_similar_frames_are_the_closest_ones_on_the_unmasked_frequencies():
+    generator = torch.Generator().manual_seed(0)
+    spectrum = torch.randn(40, 30, dtype=torch.complex64, generator=generator)
+    candidates = torch.randn(40, 12, dtype=torch.complex64, generator=generator)
+    mask = torch.zeros(40, 30)
+    mask[:20, 5] = 1.0  # half of one frame: compared on its other half
+    mask[:, 9] = 1.0  # a whole frame: compared on its neighbours
+    out = ar.similar_frames(spectrum, mask, candidates, choices=1)
+    log, candidate_log = torch.log(spectrum.abs() + 1e-6), torch.log(candidates.abs() + 1e-6)
+    expected = ((candidate_log[20:] - log[20:, 5:6]) ** 2).mean(dim=0).argmin()
+    assert torch.equal(out[:, 5], candidates[:, expected])
+    pool = torch.tensor([i for i in range(30) if i != 9])
+    nearest = pool[(pool - 9).abs().argsort()[:8]]
+    reference = log[:, nearest].mean(dim=1)
+    assert torch.equal(out[:, 9], candidates[:, ((candidate_log - reference[:, None]) ** 2).mean(dim=0).argmin()])
+    untouched = [i for i in range(30) if i not in (5, 9)]
+    assert torch.equal(out[:, untouched], spectrum[:, untouched])
+
+
+def test_a_batch_that_does_not_fit_in_memory_is_halved():
+    toy, sizes = _toy_detector(), []
+
+    class Tight:
+        def __call__(self, x):
+            sizes.append(x.shape[0])
+            if x.shape[0] > 2:
+                raise torch.cuda.OutOfMemoryError("full")
+            return toy.model(x)
+
+    detector = ar.Detector("tight", Tight(), torch.device("cpu"))
+    clips = [make_clip(seed=s)[0] for s in range(5)]
+    assert np.allclose(detector.maps_and_scores(clips, batch_size=8)[1], toy.maps_and_scores(clips)[1], atol=1e-4)
+    assert sizes == [5, 4, 2, 2, 1]

@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import faulthandler
 import json
 import shutil
+import time
 from pathlib import Path
 
 import numpy as np
@@ -221,23 +223,32 @@ def similar_frames(spectrum: torch.Tensor, mask: torch.Tensor, candidates: torch
 
     Compared in log magnitude on the frequencies of the frame that are not masked or, when there are fewer than ``min_bins``, on the
     mean of the nearest frames that are mostly unmasked; one of the ``choices`` closest candidates is taken (seeded)."""
-    generator = torch.Generator().manual_seed(seed)
-    log = torch.log(spectrum.abs() + 1e-6)
-    candidate_log = torch.log(candidates.abs() + 1e-6)
-    free = mask < 0.5
-    mostly_free = (free.float().mean(dim=0) >= 0.5).nonzero().flatten()
-    quiet = log.mean(dim=0).argsort()[: max(1, log.shape[1] // 5)]
     out = spectrum.clone()
-    for t in (mask > 0).any(dim=0).nonzero().flatten().tolist():
-        if int(free[:, t].sum()) >= min_bins:
-            reference, bins = log[:, t], free[:, t]
-        else:
-            pool = mostly_free if len(mostly_free) else quiet
-            nearest = pool[(pool - t).abs().argsort()[:neighbours]]
-            reference, bins = log[:, nearest].mean(dim=1), torch.ones(log.shape[0], dtype=torch.bool)
-        distance = ((candidate_log[bins] - reference[bins, None]) ** 2).mean(dim=0)
-        best = distance.argsort()[:choices]
-        out[:, t] = candidates[:, best[int(torch.randint(len(best), (1,), generator=generator))]]
+    frames = (mask > 0).any(dim=0).nonzero().flatten()
+    if len(frames) == 0:
+        return out
+    generator = torch.Generator().manual_seed(seed)
+    log = torch.log(spectrum.abs() + 1e-6).double()
+    candidate_log = torch.log(candidates.abs() + 1e-6).double()
+    free = mask < 0.5
+    mostly_free = (free.double().mean(dim=0) >= 0.5).nonzero().flatten()
+    pool = mostly_free if len(mostly_free) else log.mean(dim=0).argsort()[: max(1, log.shape[1] // 5)]
+    reference = log[:, frames].clone()  # (freq, m): what each frame is compared on
+    weight = free[:, frames].double()
+    poor = free[:, frames].sum(dim=0) < min_bins
+    if bool(poor.any()):
+        gaps = (pool[None, :] - frames[poor][:, None]).abs()
+        nearest = pool[gaps.argsort(dim=1)[:, :neighbours]]  # (m_poor, k)
+        reference[:, poor] = log[:, nearest].mean(dim=2)
+        weight[:, poor] = 1.0
+    # mean over the compared frequencies of (candidate - reference)^2, for every frame and candidate at once
+    weighted = weight * reference
+    distance = weight.T @ candidate_log**2 - 2 * weighted.T @ candidate_log + (weighted * reference).sum(dim=0)[:, None]
+    distance = distance / weight.sum(dim=0).clamp_min(1.0)[:, None]
+    k = min(choices, candidates.shape[1])
+    best = distance.topk(k, dim=1, largest=False).indices
+    pick = torch.randint(k, (len(frames), 1), generator=generator)
+    out[:, frames] = candidates[:, best.gather(1, pick)[:, 0]]
     return out
 
 
@@ -423,9 +434,26 @@ class Detector:
         self.normal_scores = np.asarray([] if normal_scores is None else normal_scores)
 
     @torch.no_grad()
+    def maps_and_scores(self, waveforms: list[torch.Tensor], batch_size: int = 16) -> tuple[np.ndarray, np.ndarray]:
+        """The maps ``(n, frames, bins)`` and the scores ``(n,)`` of several clips of the same length, ``batch_size`` at a time."""
+        maps, scores, start = [], [], 0
+        while start < len(waveforms):
+            try:
+                out = self.model(torch.stack([w.float() for w in waveforms[start : start + batch_size]]).to(self.device))
+            except torch.cuda.OutOfMemoryError:  # a GPU shared with others: smaller batches
+                if batch_size == 1:
+                    raise
+                batch_size //= 2
+                torch.cuda.empty_cache()
+                continue
+            maps.append(out[0][:, 0].detach().cpu().numpy())
+            scores.append(out[1].detach().cpu().numpy().reshape(-1))
+            start += batch_size
+        return np.concatenate(maps), np.concatenate(scores).astype(float)
+
     def map_and_score(self, waveform: torch.Tensor) -> tuple[np.ndarray, float]:
-        out = self.model(waveform.float().unsqueeze(0).to(self.device))
-        return out[0][0, 0].detach().cpu().numpy(), float(out[1][0])
+        maps, scores = self.maps_and_scores([waveform])
+        return maps[0], float(scores[0])
 
 
 def localisation_metrics(anomaly_map: np.ndarray, truth: np.ndarray, tau: float) -> dict[str, float]:
@@ -442,8 +470,8 @@ def localisation_metrics(anomaly_map: np.ndarray, truth: np.ndarray, tau: float)
 def shifted_map(detector: Detector, waveform: torch.Tensor, shifts: tuple[int, ...] = tuple(range(0, 16, 2))) -> np.ndarray:
     """The mean of the maps of the clip shifted in time by some frames (circularly), each shifted back: the patches of the model are
     16 frames long, so this places the borders of a region with more precision."""
-    maps = [np.roll(detector.map_and_score(torch.roll(waveform, shift * HOP))[0], -shift, axis=0) for shift in shifts]
-    return np.mean(maps, axis=0)
+    maps = detector.maps_and_scores([torch.roll(waveform, shift * HOP) for shift in shifts])[0]
+    return np.mean([np.roll(m, -shift, axis=0) for m, shift in zip(maps, shifts)], axis=0)
 
 
 def occlusion_map(detector: Detector, waveform: torch.Tensor, block_frames: int = 25, block_bins: int = 32, mode: str = "sample") -> np.ndarray:
@@ -452,11 +480,14 @@ def occlusion_map(detector: Detector, waveform: torch.Tensor, block_frames: int 
     anomaly_map, score = detector.map_and_score(waveform)
     out = np.zeros(anomaly_map.shape, dtype=np.float32)
     frames, bins = anomaly_map.shape
-    for t in range(0, frames, block_frames):
-        for f in range(0, bins, block_bins):
-            mask = torch.zeros(frames, bins)
-            mask[t : t + block_frames, f : f + block_bins] = 1.0
-            out[t : t + block_frames, f : f + block_bins] = score - detector.map_and_score(remove_anomaly(waveform, mask, mode=mode))[1]
+    blocks = [(slice(t, t + block_frames), slice(f, f + block_bins)) for t in range(0, frames, block_frames) for f in range(0, bins, block_bins)]
+    occluded = []
+    for block_ in blocks:
+        mask = torch.zeros(frames, bins)
+        mask[block_] = 1.0
+        occluded.append(remove_anomaly(waveform, mask, mode=mode))
+    for block_, after in zip(blocks, detector.maps_and_scores(occluded)[1]):
+        out[block_] = score - after
     return out
 
 
@@ -650,31 +681,35 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         add("audiosep", "text", _subtract_apply(separator, prompt), key="audiosep", fills=("subtract",))
     mixture_sdr = si_sdr(mixture, reference)
     reference_energy = float(reference.double() @ reference.double())
-    rows = []
+    results = []  # (variant, filling, cleaned clip, mask, control clip)
     for variant in variants:
         for mode in variant["fills"] or modes:
             cleaned, mask = variant["apply"](mixture, mode)
-            control = variant["apply"](reference, mode)[0]
-            if save is not None and variant["key"] and mode in (main_mode, "subtract"):
-                save(variant["key"], cleaned)
-            row = {"example": label, "mask": variant["mask"], "threshold": variant["threshold"], "mode": mode,
-                   "mask_fraction": float(mask.mean()) if mask is not None else float("nan"),
-                   "si_sdr_mixture": mixture_sdr, **removal_metrics(cleaned, mixture, anomaly)}
-            row["si_sdr_gain"] = row["si_sdr_cleaned"] - mixture_sdr
-            diff = control.double() - reference.double()
-            row["control_error_db"] = float(max(10 * np.log10(max(float(diff @ diff), 1e-20) / max(reference_energy, 1e-20)), DB_FLOOR))
-            row.update({f"loc_{k}": v for k, v in variant["loc"].items()})
-            for name, detector in scorers.items():
-                after = detector.map_and_score(cleaned)[1]
-                after_control = detector.map_and_score(control)[1]
-                row.update({f"score_{name}_mixture": mixture_scores[name], f"score_{name}_cleaned": after,
-                            f"score_{name}_background": reference_scores[name],
-                            f"pct_{name}_mixture": percentile_of(mixture_scores[name], detector.normal_scores),
-                            f"pct_{name}_cleaned": percentile_of(after, detector.normal_scores),
-                            f"pct_{name}_control": percentile_of(after_control, detector.normal_scores),
-                            f"recovery_{name}": score_recovery(mixture_scores[name], after, reference_scores[name]),
-                            f"normal_{name}_cleaned": bool(after <= limits[name])})
-            rows.append(row)
+            results.append((variant, mode, cleaned, mask, variant["apply"](reference, mode)[0]))
+    clips = [r[2] for r in results] + [r[4] for r in results]
+    scored = {name: detector.maps_and_scores(clips)[1] for name, detector in scorers.items()}
+    rows = []
+    for position, (variant, mode, cleaned, mask, control) in enumerate(results):
+        if save is not None and variant["key"] and mode in (main_mode, "subtract"):
+            save(variant["key"], cleaned)
+        row = {"example": label, "mask": variant["mask"], "threshold": variant["threshold"], "mode": mode,
+               "mask_fraction": float(mask.mean()) if mask is not None else float("nan"),
+               "si_sdr_mixture": mixture_sdr, **removal_metrics(cleaned, mixture, anomaly)}
+        row["si_sdr_gain"] = row["si_sdr_cleaned"] - mixture_sdr
+        diff = control.double() - reference.double()
+        row["control_error_db"] = float(max(10 * np.log10(max(float(diff @ diff), 1e-20) / max(reference_energy, 1e-20)), DB_FLOOR))
+        row.update({f"loc_{k}": v for k, v in variant["loc"].items()})
+        for name, detector in scorers.items():
+            after = float(scored[name][position])
+            after_control = float(scored[name][len(results) + position])
+            row.update({f"score_{name}_mixture": mixture_scores[name], f"score_{name}_cleaned": after,
+                        f"score_{name}_background": reference_scores[name],
+                        f"pct_{name}_mixture": percentile_of(mixture_scores[name], detector.normal_scores),
+                        f"pct_{name}_cleaned": percentile_of(after, detector.normal_scores),
+                        f"pct_{name}_control": percentile_of(after_control, detector.normal_scores),
+                        f"recovery_{name}": score_recovery(mixture_scores[name], after, reference_scores[name]),
+                        f"normal_{name}_cleaned": bool(after <= limits[name])})
+        rows.append(row)
     return rows
 
 
@@ -869,18 +904,34 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
         configs[judge] = build_config(base, "envmix", f"{judge}_beats", str(output), [seed], [seed])
     config = configs["patchcore"]
     device = resolve_device(config.get("device", "auto"))
+    started = time.time()
+
+    def log(message: str) -> None:
+        print(f"[{time.time() - started:7.1f} s] {message}", flush=True)
+
+    if device.type == "cuda":
+        free, total = torch.cuda.mem_get_info(device)
+        log(f"device {torch.cuda.get_device_name(device)}: {free / 2**30:.1f} of {total / 2**30:.1f} GiB free")
     set_seed(seed)
     # one dataset for both models: they have to see the same clips
-    train_dataset, test_dataset, train_loader, test_loader, _ = build_loaders(config, background_name, snr, seed, False, "patchcore")
+    log("loading UrbanSound8K and ESC-50 (if nothing happens for 5 minutes the position of the program is printed)")
+    faulthandler.dump_traceback_later(300, repeat=True)
+    try:
+        train_dataset, test_dataset, train_loader, test_loader, _ = build_loaders(config, background_name, snr, seed, False, "patchcore")
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    log(f"data ready: {len(train_dataset)} training clips")
     input_size = tuple(int(d) for d in test_dataset.img_shape[1:])
     detectors = {}
     folder_models = None if models_dir is None else models_dir / f"{background_name}_snr{snr:g}_seed{seed}"
     for name, cfg in configs.items():
+        log(f"{name}: building the model")
         model = make_model(name, cfg, device, input_size, class_name=background_name)
         meta = checkpoint_meta(name, cfg, background_name, snr, seed, len(train_dataset))
         if folder_models is not None and not retrain and load_checkpoint(name, model, folder_models, meta):
             print(f"{name}: model loaded from {folder_models}", flush=True)
         else:
+            log(f"{name}: training")
             fit_model(name, model, train_loader, test_loader, cfg, device, False)
             if folder_models is not None:
                 save_checkpoint(name, model, folder_models, meta)
@@ -896,6 +947,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     # thresholds and normal scores from the normal clips of the test set
     labels, normal_maps = [], {name: [] for name in every}
     normal_scores = {name: [] for name in every}
+    log("scoring the test clips for the thresholds")
     for images, label_batch, _masks, _tmp, _ in test_loader:
         for name, detector in every.items():
             maps, scores, _ = detector.model(images.float().to(device))
@@ -910,7 +962,8 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     underlying = test_dataset.dataset  # the AudioAnomalyDataset: the clips, their true background and the anomaly
     chosen = pick_examples(getattr(underlying, "anomaly_category_mapping", {}), labels, examples)
     rows = []
-    for index in chosen:
+    for number, index in enumerate(chosen, 1):
+        log(f"example {number}/{len(chosen)}: clip {index}")
         sample = underlying.dataset[index]
         energy = np.asarray(test_dataset[index][2]).squeeze()
         truth = SpectrogramBinarizer.by_energy_threshold(0.4, energy)
@@ -943,6 +996,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
                         {k: v for k, v in cleaned_audio.items() if k in BLIND_KEYS})
         except Exception as error:  # noqa: BLE001
             print(f"figure not written for {label}: {error!r}", flush=True)
+    log(f"{len(chosen)} examples done")
     del detectors, judges, every
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
