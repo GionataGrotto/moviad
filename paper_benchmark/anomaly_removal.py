@@ -30,17 +30,23 @@ import torch.nn.functional as F
 SAMPLE_RATE = 16000
 N_FFT, WIN_LENGTH, HOP = 512, 400, 160  # the frames of the BEATs filterbank: 25 ms windows every 10 ms
 MEL_BINS, MEL_LOW = 128, 20.0
-DEFAULT_COMBOS = ("air_conditioner:0", "engine_idling:-6", "street_music:0", "children_playing:6", "siren:-6")
+DEFAULT_COMBOS = ("air_conditioner:0", "air_conditioner:-6", "engine_idling:-6", "engine_idling:0", "street_music:0", "street_music:6",
+                  "children_playing:6", "children_playing:0", "siren:-6", "siren:0")
 #: the files of an example, in the order to listen to them
 AFTER_FILES = {"patchcore": "2_after_patchcore.wav", "dinomaly": "3_after_dinomaly.wav", "oracle": "4_after_oracle_mask.wav",
                "patchcore+fine": "7_after_patchcore_fine_mask.wav", "dinomaly+fine": "8_after_dinomaly_fine_mask.wav",
                "fused": "9_after_both_models_mask.wav", "patchcore+iter": "10_after_patchcore_iterative.wav",
-               "dinomaly+iter": "11_after_dinomaly_iterative.wav", "audiosep": "12_after_audiosep.wav"}
-FILLS = ("cap", "replace", "sample", "nmf")
+               "dinomaly+iter": "11_after_dinomaly_iterative.wav", "audiosep": "12_after_audiosep.wav",
+               "fused+iter": "13_after_both_iterative.wav", "fused+fine": "14_after_both_fine_mask.wav",
+               "patchcore+tta": "15_after_patchcore_shift_average.wav", "dinomaly+tta": "16_after_dinomaly_shift_average.wav",
+               "patchcore+occlusion": "17_after_patchcore_occlusion.wav", "dinomaly+occlusion": "18_after_dinomaly_occlusion.wav"}
+#: the methods of the blind listening test
+BLIND_KEYS = ("patchcore", "dinomaly", "fused", "patchcore+iter", "fused+iter", "oracle")
+FILLS = ("cap", "replace", "sample", "nmf", "similar", "normal")
 #: an error in dB is never reported below this: a clip left untouched has an error of -200 dB that would ruin every average
 DB_FLOOR = -40.0
 #: the optional families of methods of process_example
-EXTRAS = ("adaptive", "fine", "fusion", "iterative")
+EXTRAS = ("adaptive", "fine", "fusion", "iterative", "shift", "occlusion", "random", "grid")
 
 README = """# Anomaly removal on EnvMix (BEATs): results to listen to and read
 
@@ -68,6 +74,18 @@ Every method gets the same checks (the table columns below). `threshold` says wh
 * `audiosep` (only when it is installed): the source that AudioSep separates for the text of the anomaly class, subtracted from the clip.
 * Fillings: `sample`, `replace`, `cap` and `nmf` (the magnitude of the masked cells is predicted by a low-rank model fitted on the rest
   of the clip, the phase is the one of `sample`).
+
+More methods and checks:
+
+* `tta`, `tta-area`: the map averaged over time shifts of the clip; `occlusion`, `occlusion-area`: the drop of the score when a block of
+  the spectrogram is replaced with background. Their masks have the area of the main mask (no suffix) or of the true one (`-area`).
+* mask `random`, `<model>-moved`: the main mask of a model moved to a wrong place. A method that does not beat it does not localise.
+* mask `fused`: `wavg` (Dinomaly weighs double), `avg+fine`, `avgx3` (iterative), `avg-d1b1`... (widening and smoothing of the mask).
+* Fillings `similar` (the unmasked frame of the clip that looks most like the surroundings) and `normal` (the same among normal
+  training clips).
+* `padim` is the judge: it scores the cleaned clips and never makes a mask, so its recovery does not favour any method.
+* `report.md`: intervals, paired comparisons, breakdown by SNR, background and length of the anomaly, and the choice of the method on
+  one half of the examples checked on the other half. `blind/` and `blind_key.csv`: the blind listening test.
 
 `control error (dB)` is a check on the filling and the mask, not on the model: the same procedure is applied to the true background alone
 (without the anomaly); it should leave it as it is, so the lower the better. Likewise `pct_<model>_control` in `metrics.csv` is where the
@@ -115,8 +133,9 @@ How to read the columns:
 * Where the oracle is also poor, the limit is the method of removal (a sound that overlaps the background in frequency cannot be taken
   away without taking some background with it).
 * The maps are coarse (patches of about 160 ms x 16 mel bands): a short event may be below what they resolve.
-* The background that EnvMix stores as `bg_clip` is not the one inside the clip (it is louder by a constant factor, because the mix uses
-  an amplitude ratio and the level factor a power ratio): the reference here is the clip minus the anomaly.
+* The background and the anomaly that EnvMix stores do not have the level they have inside the clip (the stored background is off by a
+  constant factor, and a mixture that would clip is divided by its peak while the stored anomaly is not): both are rescaled here by
+  fitting the clip as their combination.
 """
 
 
@@ -196,7 +215,39 @@ def nmf_magnitude(magnitude: torch.Tensor, observed: torch.Tensor, rank: int = 8
     return (w @ h).float()
 
 
-def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_frames: int = 5, mode: str = "replace") -> torch.Tensor:
+def similar_frames(spectrum: torch.Tensor, mask: torch.Tensor, candidates: torch.Tensor, min_bins: int = 10, neighbours: int = 8,
+                   choices: int = 3, seed: int = 0) -> torch.Tensor:
+    """For every frame with a masked cell, a frame of ``candidates`` (complex, ``(freq, n)``) that looks like its surroundings.
+
+    Compared in log magnitude on the frequencies of the frame that are not masked or, when there are fewer than ``min_bins``, on the
+    mean of the nearest frames that are mostly unmasked; one of the ``choices`` closest candidates is taken (seeded)."""
+    generator = torch.Generator().manual_seed(seed)
+    log = torch.log(spectrum.abs() + 1e-6)
+    candidate_log = torch.log(candidates.abs() + 1e-6)
+    free = mask < 0.5
+    mostly_free = (free.float().mean(dim=0) >= 0.5).nonzero().flatten()
+    quiet = log.mean(dim=0).argsort()[: max(1, log.shape[1] // 5)]
+    out = spectrum.clone()
+    for t in (mask > 0).any(dim=0).nonzero().flatten().tolist():
+        if int(free[:, t].sum()) >= min_bins:
+            reference, bins = log[:, t], free[:, t]
+        else:
+            pool = mostly_free if len(mostly_free) else quiet
+            nearest = pool[(pool - t).abs().argsort()[:neighbours]]
+            reference, bins = log[:, nearest].mean(dim=1), torch.ones(log.shape[0], dtype=torch.bool)
+        distance = ((candidate_log[bins] - reference[bins, None]) ** 2).mean(dim=0)
+        best = distance.argsort()[:choices]
+        out[:, t] = candidates[:, best[int(torch.randint(len(best), (1,), generator=generator))]]
+    return out
+
+
+def normal_bank(clips) -> torch.Tensor:
+    """The STFT frames of some normal clips of the training set, side by side: the material of the ``normal`` filling."""
+    return torch.cat([_stft(clip.float())[0] for clip in clips], dim=1)
+
+
+def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_frames: int = 5, mode: str = "replace",
+                     bank: torch.Tensor | None = None) -> torch.Tensor:
     """The waveform with the masked cells of its STFT (``mask``: ``(n_fft/2 + 1, frames)`` in [0, 1]) filled with a background estimate.
 
     ``mode``: ``"cap"``: new magnitude ``(1 - m) |X| + m min(|X|, background)`` (it can only take energy away, but leaves the anomaly where
@@ -204,7 +255,8 @@ def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_
     background level, whatever they had); ``"sample"``: every masked cell takes the complex value (magnitude and phase) of the same
     frequency in a random frame outside the mask, so the filled part is real background and not a flat smooth surface; ``"nmf"``: the
     magnitude of the masked cells is predicted by a low-rank model fitted on the cells outside the mask (the phase is the one of
-    ``"sample"``).
+    ``"sample"``); ``"similar"``: each masked frame takes the unmasked frame of the clip that looks most like its surroundings;
+    ``"normal"``: the same, choosing among the frames of normal training clips (``bank``, brought to the level of the clip).
     """
     if mode not in FILLS:
         raise ValueError(f"mode must be one of {FILLS}, got {mode!r}")
@@ -212,6 +264,20 @@ def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_
     magnitude, phase = spectrum.abs(), torch.angle(spectrum)
     mask = mask.clamp(0, 1)
     unmasked = mask < 0.5
+    if mode in ("similar", "normal"):
+        if mode == "normal":
+            if bank is None:
+                raise ValueError("the 'normal' filling needs a bank of frames of normal clips")
+            level = magnitude[unmasked].median() / bank.abs().median().clamp_min(1e-8) if int(unmasked.sum()) > 100 else 1.0
+            candidates = bank * level
+        else:
+            coverage = mask.mean(dim=0)
+            good = (coverage < 0.25).nonzero().flatten()
+            if len(good) < min_background_frames:
+                good = coverage.argsort()[: max(min_background_frames, coverage.shape[0] // 5)]
+            candidates = spectrum[:, good]
+        mixed = spectrum * (1 - mask) + similar_frames(spectrum, mask, candidates) * mask
+        return torch.istft(mixed, N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True, length=waveform.shape[0])
     if mode in ("sample", "nmf"):
         generator = torch.Generator().manual_seed(0)
         quiet = magnitude.argsort(dim=1)[:, : max(min_background_frames, magnitude.shape[1] // 5)]  # the quietest frames, if the mask leaves few
@@ -233,11 +299,12 @@ def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_
                        length=waveform.shape[0])
 
 
-def remove_anomaly(waveform: torch.Tensor, mask_fbank: torch.Tensor, min_background_frames: int = 5, mode: str = "replace") -> torch.Tensor:
+def remove_anomaly(waveform: torch.Tensor, mask_fbank: torch.Tensor, min_background_frames: int = 5, mode: str = "replace",
+                   bank: torch.Tensor | None = None) -> torch.Tensor:
     """:func:`remove_from_stft` with a mask on the grid of the filterbank (``(frames, 128)`` in [0, 1])."""
     if mode not in FILLS:
         raise ValueError(f"mode must be one of {FILLS}, got {mode!r}")
-    return remove_from_stft(waveform, to_stft_grid(mask_fbank, stft_frames(waveform.shape[0])), min_background_frames, mode)
+    return remove_from_stft(waveform, to_stft_grid(mask_fbank, stft_frames(waveform.shape[0])), min_background_frames, mode, bank)
 
 
 def refine_mask(waveform: torch.Tensor, coarse: torch.Tensor, margin_db: float = 3.0, min_background_frames: int = 5) -> torch.Tensor:
@@ -256,6 +323,22 @@ def si_sdr(estimate: torch.Tensor, reference: torch.Tensor) -> float:
     target = (estimate @ reference) / (reference @ reference).clamp_min(1e-20) * reference
     noise = estimate - target
     return float(10 * torch.log10((target @ target).clamp_min(1e-20) / (noise @ noise).clamp_min(1e-20)))
+
+
+def split_mixture(mixture: torch.Tensor, background_clip: torch.Tensor, anomaly_clip: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The background and the anomaly as they are inside the mixture: ``(background, anomaly)`` with ``mixture = background + anomaly``.
+
+    EnvMix stores neither with the level it has in the clip: the stored background is off by a constant factor, and a mixture that
+    would clip is divided by its peak while the stored anomaly is not. The mixture is linear in the two stored clips, so their two
+    factors are fitted by least squares and the anomaly is taken with its fitted one.
+    """
+    basis = torch.stack([background_clip.double(), anomaly_clip.double()], dim=1)
+    factors = torch.linalg.lstsq(basis, mixture.double()[:, None]).solution[:, 0]
+    error = float((basis @ factors - mixture.double()).norm() / mixture.double().norm().clamp_min(1e-20))
+    if error > 1e-2:
+        print(f"warning: the clip is not a combination of its background and anomaly (relative error {error:.3f})", flush=True)
+    anomaly = (factors[1] * anomaly_clip.double()).to(mixture.dtype)
+    return mixture - anomaly, anomaly
 
 
 def removal_metrics(cleaned: torch.Tensor, mixture: torch.Tensor, anomaly: torch.Tensor) -> dict[str, float]:
@@ -292,11 +375,13 @@ def normalise_map(anomaly_map: np.ndarray, tau: float) -> np.ndarray:
     return anomaly_map / tau if tau > 0 else anomaly_map - tau + 1.0
 
 
-def fuse_maps(maps: dict[str, np.ndarray], taus: dict[str, float], how: str = "and") -> np.ndarray:
+def fuse_maps(maps: dict[str, np.ndarray], taus: dict[str, float], how: str = "and", weights: dict[str, float] | None = None) -> np.ndarray:
     """The maps of several models in units of their thresholds, combined: ``and`` = the minimum (a pixel counts only if every model
-    flags it), ``avg`` = the mean. The fused map is at its threshold where it is 1."""
+    flags it), ``avg`` = the mean (weighted by ``weights`` when given). The fused map is at its threshold where it is 1."""
     stack = np.stack([normalise_map(m, taus[name]) for name, m in maps.items()])
-    return stack.min(axis=0) if how == "and" else stack.mean(axis=0)
+    if how == "and":
+        return stack.min(axis=0)
+    return np.average(stack, axis=0, weights=None if weights is None else [weights.get(name, 1.0) for name in maps])
 
 
 def score_recovery(mixture_score: float, cleaned_score: float, background_score: float, min_gap: float = 0.15) -> float:
@@ -339,8 +424,8 @@ class Detector:
 
     @torch.no_grad()
     def map_and_score(self, waveform: torch.Tensor) -> tuple[np.ndarray, float]:
-        maps, scores, _ = self.model(waveform.float().unsqueeze(0).to(self.device))
-        return maps[0, 0].detach().cpu().numpy(), float(scores[0])
+        out = self.model(waveform.float().unsqueeze(0).to(self.device))
+        return out[0][0, 0].detach().cpu().numpy(), float(out[1][0])
 
 
 def localisation_metrics(anomaly_map: np.ndarray, truth: np.ndarray, tau: float) -> dict[str, float]:
@@ -354,34 +439,88 @@ def localisation_metrics(anomaly_map: np.ndarray, truth: np.ndarray, tau: float)
     return out
 
 
-def iterative_remove(detector: Detector, waveform: torch.Tensor, tau: float, mode: str, iterations: int, limit: float):
-    """Remove, look again and remove what the model still flags: up to ``iterations`` times, and not at all if the score of the clip
-    is already at most ``limit`` (a normal clip). Returns the cleaned clip and the union of the masks."""
+def shifted_map(detector: Detector, waveform: torch.Tensor, shifts: tuple[int, ...] = tuple(range(0, 16, 2))) -> np.ndarray:
+    """The mean of the maps of the clip shifted in time by some frames (circularly), each shifted back: the patches of the model are
+    16 frames long, so this places the borders of a region with more precision."""
+    maps = [np.roll(detector.map_and_score(torch.roll(waveform, shift * HOP))[0], -shift, axis=0) for shift in shifts]
+    return np.mean(maps, axis=0)
+
+
+def occlusion_map(detector: Detector, waveform: torch.Tensor, block_frames: int = 25, block_bins: int = 32, mode: str = "sample") -> np.ndarray:
+    """What the score of the model depends on: one block of the spectrogram at a time is replaced with background, and the map is the
+    drop of the score (the grid of the filterbank)."""
+    anomaly_map, score = detector.map_and_score(waveform)
+    out = np.zeros(anomaly_map.shape, dtype=np.float32)
+    frames, bins = anomaly_map.shape
+    for t in range(0, frames, block_frames):
+        for f in range(0, bins, block_bins):
+            mask = torch.zeros(frames, bins)
+            mask[t : t + block_frames, f : f + block_bins] = 1.0
+            out[t : t + block_frames, f : f + block_bins] = score - detector.map_and_score(remove_anomaly(waveform, mask, mode=mode))[1]
+    return out
+
+
+def shifted_mask(mask: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """The same mask (shape and area) in a wrong place: rolled in time and frequency by between a quarter and three quarters."""
+    rng = np.random.default_rng(seed)
+    shift = tuple(int(rng.integers(size // 4, 3 * size // 4 + 1)) for size in mask.shape)
+    return torch.roll(mask, shift, dims=(0, 1))
+
+
+def iterate(waveform: torch.Tensor, look, mode: str, iterations: int, bank: torch.Tensor | None = None):
+    """Remove, look again and remove what is still flagged, up to ``iterations`` times. ``look(clip)`` gives the mask on the grid of
+    the filterbank, or None to stop. Returns the cleaned clip and the union of the masks."""
     current = waveform
     union = torch.zeros(N_FFT // 2 + 1, stft_frames(waveform.shape[0]))
     for _ in range(iterations):
-        anomaly_map, score = detector.map_and_score(current)
-        if score <= limit:
+        fbank_mask = look(current)
+        if fbank_mask is None:
             break
-        mask = to_stft_grid(maps_to_mask(torch.as_tensor(anomaly_map), tau), union.shape[1])
+        mask = to_stft_grid(fbank_mask, union.shape[1])
         union = torch.maximum(union, mask)
-        current = remove_from_stft(current, mask, mode=mode)
+        current = remove_from_stft(current, mask, mode=mode, bank=bank)
     return current, union
 
 
-def _fixed_apply(mask: torch.Tensor):
-    return lambda w, mode: (remove_from_stft(w, mask, mode=mode), mask)
+def iterative_remove(detector: Detector, waveform: torch.Tensor, tau: float, mode: str, iterations: int, limit: float,
+                     bank: torch.Tensor | None = None):
+    """:func:`iterate` with one model: nothing is removed once the score of the clip is at most ``limit`` (a normal clip)."""
+    def look(clip):
+        anomaly_map, score = detector.map_and_score(clip)
+        return None if score <= limit else maps_to_mask(torch.as_tensor(anomaly_map), tau)
+
+    return iterate(waveform, look, mode, iterations, bank)
 
 
-def _fine_apply(coarse: torch.Tensor, margin_db: float):
+def _fused_look(detectors: dict[str, Detector], taus: dict[str, float], limits: dict[str, float]):
+    def look(clip):
+        maps, scores = {}, {}
+        for name, detector in detectors.items():
+            maps[name], scores[name] = detector.map_and_score(clip)
+        if all(scores[name] <= limits[name] for name in detectors):
+            return None
+        return maps_to_mask(torch.as_tensor(fuse_maps(maps, taus, "avg")), 1.0)
+
+    return look
+
+
+def _fixed_apply(mask: torch.Tensor, bank=None):
+    return lambda w, mode: (remove_from_stft(w, mask, mode=mode, bank=bank), mask)
+
+
+def _fine_apply(coarse: torch.Tensor, margin_db: float, bank=None):
     def apply(w, mode):
         mask = refine_mask(w, coarse, margin_db)
-        return remove_from_stft(w, mask, mode=mode), mask
+        return remove_from_stft(w, mask, mode=mode, bank=bank), mask
     return apply
 
 
-def _iterative_apply(detector: Detector, tau: float, iterations: int, limit: float):
-    return lambda w, mode: iterative_remove(detector, w, tau, mode, iterations, limit)
+def _iterative_apply(detector: Detector, tau: float, iterations: int, limit: float, bank=None):
+    return lambda w, mode: iterative_remove(detector, w, tau, mode, iterations, limit, bank)
+
+
+def _fused_iterative_apply(look, iterations: int, bank=None):
+    return lambda w, mode: iterate(w, look, mode, iterations, bank)
 
 
 def _subtract_apply(separator, prompt: str):
@@ -426,7 +565,8 @@ class AudioSepSeparator:
 def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anomaly: torch.Tensor, truth_mask: np.ndarray, label: str,
                     quantiles: tuple[float, ...] = (0.95,), modes: tuple[str, ...] = ("replace",), normal_quantile: float = 0.95,
                     save=None, main_threshold: str | None = None, main_mode: str | None = None, extras: tuple[str, ...] = EXTRAS,
-                    separator=None, prompt: str = "", iterations: int = 3, relative: float = 0.5, margin_db: float = 3.0) -> list[dict]:
+                    separator=None, prompt: str = "", iterations: int = 3, relative: float = 0.5, margin_db: float = 3.0,
+                    judges: dict[str, Detector] | None = None, bank: torch.Tensor | None = None) -> list[dict]:
     """One row per method, mask and way of filling it.
 
     Masks: every detector with a threshold per quantile (``q0.95``...) and with the area of the true mask (``area``, which separates the
@@ -437,13 +577,19 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
     background inside the clip (``mixture - anomaly``) and scored again by every detector. As a control the same procedure is applied to
     that background alone: ``control_error_db`` is how much it changes it and ``pct_<model>_control`` where the score of the result falls.
     ``save(key, cleaned)`` is called for the main threshold and filling of each method, and for the oracle.
+
+    More ``extras``: ``shift`` (maps averaged over time shifts, same area as the main mask and as the true one), ``occlusion`` (the drop
+    of the score when a block is removed), ``random`` (the main mask of each model moved to a wrong place: what any mask of that size
+    achieves), ``grid`` (other widenings and smoothings of the fused mask). ``judges`` score the cleaned clips but make no mask.
+    ``bank``: frames of normal clips for the ``normal`` filling.
     """
     reference = mixture - anomaly
     main_threshold = main_threshold or f"q{quantiles[0]:g}"
     main_q = float(main_threshold[1:])
     main_mode = main_mode or modes[0]
     maps, mixture_scores, reference_scores, limits = {}, {}, {}, {}
-    for name, detector in detectors.items():
+    scorers = {**detectors, **(judges or {})}
+    for name, detector in scorers.items():
         maps[name], mixture_scores[name] = detector.map_and_score(mixture)
         reference_scores[name] = detector.map_and_score(reference)[1]
         limits[name] = float(np.quantile(detector.normal_scores, normal_quantile)) if len(detector.normal_scores) else float("inf")
@@ -456,28 +602,50 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
     def add(mask, threshold, apply, localisation=None, key=None, fills=None):
         variants.append({"mask": mask, "threshold": threshold, "apply": apply, "loc": localisation or {}, "key": key, "fills": fills})
 
+    fixed = lambda fbank_mask: _fixed_apply(on_stft(fbank_mask), bank)  # noqa: E731
     for name, detector in detectors.items():
         amap, tensor = maps[name], torch.as_tensor(maps[name])
         for q in quantiles:
             tau = detector.thresholds[q]
-            add(name, f"q{q:g}", _fixed_apply(on_stft(maps_to_mask(tensor, tau))), localisation_metrics(amap, truth_mask, tau), name if q == main_q else None)
+            add(name, f"q{q:g}", fixed(maps_to_mask(tensor, tau)), localisation_metrics(amap, truth_mask, tau), name if q == main_q else None)
         tau = area_threshold(amap, truth_fraction)
-        add(name, "area", _fixed_apply(on_stft(maps_to_mask(tensor, tau))), localisation_metrics(amap, truth_mask, tau))
+        add(name, "area", fixed(maps_to_mask(tensor, tau)), localisation_metrics(amap, truth_mask, tau))
+        main_mask = maps_to_mask(tensor, detector.thresholds[main_q])
+        main_fraction = float((amap > detector.thresholds[main_q]).mean())
         if "adaptive" in extras:
             tau = adaptive_threshold(amap, relative)
-            add(name, f"rel{relative:g}", _fixed_apply(on_stft(maps_to_mask(tensor, tau))), localisation_metrics(amap, truth_mask, tau))
+            add(name, f"rel{relative:g}", fixed(maps_to_mask(tensor, tau)), localisation_metrics(amap, truth_mask, tau))
         if "fine" in extras:
-            coarse = on_stft(maps_to_mask(tensor, detector.thresholds[main_q]))
-            add(name, f"q{main_q:g}+fine", _fine_apply(coarse, margin_db), key=f"{name}+fine")
+            add(name, f"q{main_q:g}+fine", _fine_apply(on_stft(main_mask), margin_db, bank), key=f"{name}+fine")
         if "iterative" in extras:
-            add(name, f"q{main_q:g}x{iterations}", _iterative_apply(detector, detector.thresholds[main_q], iterations, limits[name]), key=f"{name}+iter")
+            add(name, f"q{main_q:g}x{iterations}", _iterative_apply(detector, detector.thresholds[main_q], iterations, limits[name], bank), key=f"{name}+iter")
+        if "random" in extras:
+            add("random", f"{name}-moved", fixed(shifted_mask(main_mask)))
+        for family, make_map in (("shift", shifted_map), ("occlusion", occlusion_map)):
+            if family not in extras:
+                continue
+            other = make_map(detector, mixture)
+            short = "tta" if family == "shift" else "occlusion"
+            for suffix, fraction, key in (("", main_fraction, f"{name}+{short}"), ("-area", truth_fraction, None)):
+                tau = area_threshold(other, fraction)
+                add(name, short + suffix, fixed(maps_to_mask(torch.as_tensor(other), tau)), localisation_metrics(other, truth_mask, tau), key)
     if "fusion" in extras and len(detectors) > 1:
         taus = {name: detector.thresholds[main_q] for name, detector in detectors.items()}
-        for how in ("and", "avg"):
-            fused = fuse_maps(maps, taus, how)
-            add("fused", how, _fixed_apply(on_stft(maps_to_mask(torch.as_tensor(fused), 1.0))), localisation_metrics(fused, truth_mask, 1.0),
-                "fused" if how == "avg" else None)
-    add("oracle", "truth", _fixed_apply(on_stft(maps_to_mask(truth, 0.5))), key="oracle")
+        own = {name: maps[name] for name in detectors}
+        weighted = {name: (2.0 if name == "dinomaly" else 1.0) for name in detectors}  # Dinomaly localises better
+        for how, label_, weights in (("and", "and", None), ("avg", "avg", None), ("avg", "wavg", weighted)):
+            fused = fuse_maps(own, taus, how, weights)
+            add("fused", label_, fixed(maps_to_mask(torch.as_tensor(fused), 1.0)), localisation_metrics(fused, truth_mask, 1.0),
+                "fused" if label_ == "avg" else None)
+        average = torch.as_tensor(fuse_maps(own, taus, "avg"))
+        if "fine" in extras:
+            add("fused", "avg+fine", _fine_apply(on_stft(maps_to_mask(average, 1.0)), margin_db, bank), key="fused+fine")
+        if "iterative" in extras:
+            add("fused", f"avgx{iterations}", _fused_iterative_apply(_fused_look(detectors, taus, limits), iterations, bank), key="fused+iter")
+        if "grid" in extras:
+            for dilate, blur in ((1, 1), (3, 3), (9, 5)):
+                add("fused", f"avg-d{dilate}b{blur}", fixed(maps_to_mask(average, 1.0, dilate, blur)))
+    add("oracle", "truth", fixed(maps_to_mask(truth, 0.5)), key="oracle")
     if separator is not None:
         add("audiosep", "text", _subtract_apply(separator, prompt), key="audiosep", fills=("subtract",))
     mixture_sdr = si_sdr(mixture, reference)
@@ -487,7 +655,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         for mode in variant["fills"] or modes:
             cleaned, mask = variant["apply"](mixture, mode)
             control = variant["apply"](reference, mode)[0]
-            if save is not None and variant["key"] and mode in (main_mode, "subtract") and variant["threshold"] in (main_threshold, "truth", "avg", "text", f"q{main_q:g}+fine", f"q{main_q:g}x{iterations}"):
+            if save is not None and variant["key"] and mode in (main_mode, "subtract"):
                 save(variant["key"], cleaned)
             row = {"example": label, "mask": variant["mask"], "threshold": variant["threshold"], "mode": mode,
                    "mask_fraction": float(mask.mean()) if mask is not None else float("nan"),
@@ -496,7 +664,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
             diff = control.double() - reference.double()
             row["control_error_db"] = float(max(10 * np.log10(max(float(diff @ diff), 1e-20) / max(reference_energy, 1e-20)), DB_FLOOR))
             row.update({f"loc_{k}": v for k, v in variant["loc"].items()})
-            for name, detector in detectors.items():
+            for name, detector in scorers.items():
                 after = detector.map_and_score(cleaned)[1]
                 after_control = detector.map_and_score(control)[1]
                 row.update({f"score_{name}_mixture": mixture_scores[name], f"score_{name}_cleaned": after,
@@ -555,6 +723,9 @@ def save_wav(path: Path, waveform: torch.Tensor, scale: float) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- saved models
+PADIM_STATE = ("random_dimensions", "gauss_mean", "gauss_cov", "score_mean", "score_std", "fit_grid")
+
+
 def trained_state(name: str, model) -> dict[str, torch.Tensor]:
     """What training changed, without BEATs (a pretrained, frozen copy of it is loaded again with the model).
 
@@ -562,6 +733,8 @@ def trained_state(name: str, model) -> dict[str, torch.Tensor]:
     """
     if name == "dinomaly":
         return {k: v.detach().cpu() for k, v in model.trainable.state_dict().items()}
+    if name == "padim":  # the Gaussians are plain attributes, not part of the state of the module
+        return {k: torch.as_tensor(getattr(model, k)).detach().cpu() for k in PADIM_STATE if getattr(model, k) is not None}
     return {k: v.detach().cpu() for k, v in model.state_dict().items() if not k.startswith("feature_extractor.")}
 
 
@@ -586,7 +759,18 @@ def load_checkpoint(name: str, model, folder: Path, meta: dict) -> bool:
         print(f"{name}: the saved model in {folder} was trained with other settings: it is trained again", flush=True)
         return False
     state = torch.load(weights, map_location="cpu", weights_only=True)
-    if name == "dinomaly":
+    if name == "padim":
+        for key, value in state.items():
+            if key == "random_dimensions":
+                model.random_dimensions.data = value.to(model.random_dimensions.device)
+            elif key in ("gauss_mean", "gauss_cov"):
+                setattr(model, key, value.numpy())  # numpy, as PaDiM keeps them
+            elif key == "fit_grid":
+                model.fit_grid = tuple(int(v) for v in value)
+            else:
+                setattr(model, key, value)
+        model._inference_cache = {}
+    elif name == "dinomaly":
         model.trainable.load_state_dict(state)
     else:
         model.load_state_dict(state, strict=False)  # the BEATs weights are not in the file
@@ -647,10 +831,33 @@ def aggregate_table(rows: list[dict], detectors: list[str]) -> str:
     return "\n".join(lines)
 
 
+def write_blind(output: Path, label: str, folder: Path, keys: list[str]) -> None:
+    """The blind listening test: the cleaned clips of an example as ``A.wav``, ``B.wav``... in a random (seeded) order, with the input and
+    the true background; ``blind_key.csv`` (outside the folder) says which is which and ``blind/scores.csv`` is the sheet to fill."""
+    import zlib
+
+    order = list(np.random.default_rng(zlib.crc32(label.encode())).permutation(len(keys)))
+    target = output / "blind" / label
+    target.mkdir(parents=True, exist_ok=True)
+    for source, name in (("1_before.wav", "input.wav"), ("5_true_background.wav", "reference_background.wav")):
+        if (folder / source).exists():
+            shutil.copyfile(folder / source, target / name)
+    scores, key = output / "blind" / "scores.csv", output / "blind_key.csv"
+    for path, header in ((scores, "example,clip,anomaly_removed_0_to_5,background_quality_0_to_5,notes"), (key, "example,clip,method")):
+        if not path.exists():
+            path.write_text(header + "\n", encoding="utf-8")
+    with scores.open("a", encoding="utf-8") as score_file, key.open("a", encoding="utf-8") as key_file:
+        for position, index in enumerate(order):
+            letter = "ABCDEFGHIJ"[position]
+            shutil.copyfile(folder / AFTER_FILES[keys[index]], target / f"{letter}.wav")
+            score_file.write(f"{label},{letter},,,\n")
+            key_file.write(f"{label},{letter},{keys[index]}\n")
+
+
 def run_combo(base: dict, background_name: str, snr: float, seed: int, examples: int, output: Path, quantiles: tuple[float, ...],
               models_dir: Path | None = None, retrain: bool = False, modes: tuple[str, ...] = ("sample", "replace", "cap", "nmf"),
               main_quantile: float | None = None, main_mode: str | None = None, extras: tuple[str, ...] = EXTRAS,
-              separator=None, iterations: int = 3) -> list[dict]:
+              separator=None, iterations: int = 3, judge: str | None = "padim", bank_clips: int = 12) -> list[dict]:
     from moviad.datasets.audio_dataset import SpectrogramBinarizer
     from benchmark_common import fit_model, make_model, resolve_device, set_seed
     from run_beats_benchmark import build_config
@@ -658,6 +865,8 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
 
     configs = {"patchcore": build_config(base, "envmix", "patchcore_beats_std_1pct", str(output), [seed], [seed]),
                "dinomaly": build_config(base, "envmix", "dinomaly_beats", str(output), [seed], [seed])}
+    if judge:
+        configs[judge] = build_config(base, "envmix", f"{judge}_beats", str(output), [seed], [seed])
     config = configs["patchcore"]
     device = resolve_device(config.get("device", "auto"))
     set_seed(seed)
@@ -678,17 +887,23 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
                 print(f"{name}: model saved in {folder_models}", flush=True)
         model.eval()
         detectors[name] = Detector(name, model.to(device), device)
+    judges = {judge: detectors.pop(judge)} if judge else {}
+    every = {**detectors, **judges}
+    bank = None
+    if "normal" in modes:
+        step = max(1, len(train_dataset) // bank_clips)
+        bank = normal_bank([torch.as_tensor(train_dataset[i]) for i in range(0, len(train_dataset), step)][:bank_clips])
     # thresholds and normal scores from the normal clips of the test set
-    labels, normal_maps = [], {name: [] for name in detectors}
-    normal_scores = {name: [] for name in detectors}
+    labels, normal_maps = [], {name: [] for name in every}
+    normal_scores = {name: [] for name in every}
     for images, label_batch, _masks, _tmp, _ in test_loader:
-        for name, detector in detectors.items():
+        for name, detector in every.items():
             maps, scores, _ = detector.model(images.float().to(device))
             keep = (label_batch == 0).nonzero().flatten().tolist()
             normal_maps[name] += [maps[i, 0].detach().cpu().numpy() for i in keep]
             normal_scores[name] += [float(scores[i]) for i in keep]
         labels += [int(x) for x in label_batch]
-    for name, detector in detectors.items():
+    for name, detector in every.items():
         pixels = np.concatenate([m.ravel() for m in normal_maps[name]])
         detector.thresholds = {q: float(np.quantile(pixels, q)) for q in quantiles}
         detector.normal_scores = np.asarray(normal_scores[name])
@@ -709,19 +924,26 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
             cleaned_audio[variant] = cleaned
             save_wav(folder / AFTER_FILES[variant], cleaned, scale)
 
-        background = sample.audio_clip - sample.anomaly_clip  # the background that is really inside the clip (bg_clip is louder: see README)
-        rows += process_example(detectors, sample.audio_clip, sample.anomaly_clip, truth, label, quantiles=quantiles, modes=modes, save=save,
+        background, anomaly = split_mixture(sample.audio_clip, sample.bg_clip, sample.anomaly_clip)  # see split_mixture and the README
+        new_rows = process_example(detectors, sample.audio_clip, anomaly, truth, label, quantiles=quantiles, modes=modes, save=save,
                                 main_threshold=None if main_quantile is None else f"q{main_quantile:g}", main_mode=main_mode,
-                                extras=extras, separator=separator, prompt=str(category).replace("_", " "), iterations=iterations)
+                                extras=extras, separator=separator, prompt=str(category).replace("_", " "), iterations=iterations,
+                                judges=judges, bank=bank)
+        seconds = (sample.anomaly_end_idx - sample.anomaly_start_idx) / SAMPLE_RATE
+        for row in new_rows:
+            row.update({"background": background_name, "clip_snr": float(snr), "anomaly_class": str(category), "anomaly_seconds": float(seconds)})
+        rows += new_rows
         save_wav(folder / "1_before.wav", sample.audio_clip, scale)  # the same scale for every file of the example: the levels are comparable
         save_wav(folder / "5_true_background.wav", background, scale)
-        save_wav(folder / "6_anomaly_only.wav", sample.anomaly_clip, scale)
+        save_wav(folder / "6_anomaly_only.wav", anomaly, scale)
+        write_blind(output, label, folder, [k for k in BLIND_KEYS if k in cleaned_audio])
         maps = {name: d.map_and_score(sample.audio_clip)[0] for name, d in detectors.items()}
         try:  # the audio and the numbers are already written: a problem with the figure must not stop the run
-            save_figure(folder / "figure.png", sample.audio_clip, background, maps, truth, cleaned_audio)
+            save_figure(folder / "figure.png", sample.audio_clip, background, maps, truth,
+                        {k: v for k, v in cleaned_audio.items() if k in BLIND_KEYS})
         except Exception as error:  # noqa: BLE001
             print(f"figure not written for {label}: {error!r}", flush=True)
-    del detectors
+    del detectors, judges, every
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return rows
@@ -732,11 +954,12 @@ def main() -> None:
     parser.add_argument("--base-config", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("results/paper_benchmark/anomaly_removal"))
     parser.add_argument("--combos", nargs="+", default=list(DEFAULT_COMBOS), metavar="BACKGROUND:SNR_DB")
-    parser.add_argument("--examples-per-combo", type=int, default=2)
+    parser.add_argument("--examples-per-combo", type=int, default=6)
+    parser.add_argument("--judge", choices=("padim", "none"), default="padim", help="a third model that scores the cleaned clips and makes no mask")
     parser.add_argument("--seed", type=int, default=1, help="not 0: with 0 the contamination of EnvMix is not seeded")
     parser.add_argument("--quantiles", nargs="+", type=float, default=[0.9, 0.95, 0.99],
                         help="the map thresholds: these quantiles of the pixels of the normal test clips (every one is evaluated)")
-    parser.add_argument("--modes", nargs="+", choices=FILLS, default=["sample", "replace", "cap", "nmf"], help="how the masked part is filled")
+    parser.add_argument("--modes", nargs="+", choices=FILLS, default=["sample", "similar", "normal"], help="how the masked part is filled (replace, cap and nmf are weaker)")
     parser.add_argument("--main-quantile", type=float, default=0.95, help="the threshold of the wav files and of the main table")
     parser.add_argument("--main-mode", choices=FILLS, default="sample", help="the way of filling of the wav files and of the main table")
     parser.add_argument("--extras", nargs="*", choices=EXTRAS, default=list(EXTRAS), help="the families of methods to try besides the plain thresholds")
@@ -757,12 +980,14 @@ def main() -> None:
             parser.error("--audiosep-python needs --audiosep-dir")
         separator = AudioSepSeparator(args.audiosep_python, args.audiosep_dir, args.audiosep_checkpoint)
     all_rows: list[dict] = []
+    for stale in (args.output_dir / "blind_key.csv", args.output_dir / "blind" / "scores.csv"):
+        stale.unlink(missing_ok=True)
     for combo in args.combos:
         background, snr = combo.rsplit(":", 1)
         print(f"\n===== {background} at {float(snr):g} dB", flush=True)
         all_rows += run_combo(base, background, float(snr), args.seed, args.examples_per_combo, args.output_dir, quantiles,
                               None if args.no_save else args.models_dir, args.retrain, tuple(args.modes), args.main_quantile, args.main_mode,
-                              tuple(args.extras), separator, args.iterations)
+                              tuple(args.extras), separator, args.iterations, None if args.judge == "none" else args.judge)
         if all_rows:  # written after every combo: a crash keeps what is done
             args.output_dir.mkdir(parents=True, exist_ok=True)
             fields = list(dict.fromkeys(k for row in all_rows for k in row))
@@ -770,11 +995,14 @@ def main() -> None:
                 writer = csv.DictWriter(handle, fieldnames=fields)
                 writer.writeheader()
                 writer.writerows(all_rows)
-            detector_names = ["patchcore", "dinomaly"]
+            detector_names = ["patchcore", "dinomaly"] + ([] if args.judge == "none" else [args.judge])
             (args.output_dir / "summary.md").write_text(summary_table(all_rows, detector_names, args.main_mode) + "\n", encoding="utf-8")
             (args.output_dir / "aggregate.md").write_text(aggregate_table(all_rows, detector_names) + "\n", encoding="utf-8")
             (args.output_dir / "README.md").write_text(README, encoding="utf-8")
     if all_rows:
+        from anomaly_removal_report import write_report
+
+        write_report(args.output_dir / "metrics.csv", args.output_dir / "report.md")
         archive = shutil.make_archive(str(args.output_dir), "zip", root_dir=args.output_dir)  # the folder to download
         print(f"\nResults in {args.output_dir}\nZip to download: {archive}")
     else:

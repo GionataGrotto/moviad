@@ -197,6 +197,22 @@ def test_the_fine_mask_keeps_only_what_sticks_out_and_the_fusion_needs_both_mode
     assert 0.0 < ar.adaptive_threshold(np.array([0.0, 4.0]), 0.5) == 2.0
 
 
+@pytest.mark.parametrize("loudness", [0.2, 8.0])  # without and with the normalisation of a mixture that would clip
+def test_the_background_and_the_anomaly_are_taken_with_the_level_they_have_in_the_mixture(loudness):
+    from moviad.datasets.audio_dataset import AudioAnomalyDataset
+
+    _, background, tone = make_clip()
+    background = background * loudness
+    stored_anomaly = tone.clone()
+    mixture = AudioAnomalyDataset._mix_signal_with_noise(background, stored_anomaly, -6.0)  # scales stored_anomaly in place
+    stored_background = background * 0.8
+    assert (mixture.abs().max() >= 0.999) == (loudness > 1)
+    found_background, found_anomaly = ar.split_mixture(mixture, stored_background, stored_anomaly)
+    assert torch.allclose(found_background + found_anomaly, mixture, atol=1e-5)
+    correlation = torch.corrcoef(torch.stack([found_background, background]))[0, 1]
+    assert correlation > 0.9999  # the background alone, nothing of the anomaly left in it
+
+
 def test_the_removal_metrics_tell_an_untouched_clip_from_a_clean_one():
     mixture, background, tone = make_clip()
     untouched = ar.removal_metrics(mixture, mixture, tone)
@@ -319,3 +335,139 @@ def test_a_wav_is_written_with_the_standard_library_and_reads_back(tmp_path):
     ar.save_wav(tmp_path / "loud.wav", tone * 10, scale=1.0)  # clipped, never wrapped around
     with wave.open(str(tmp_path / "loud.wav"), "rb") as handle:
         assert np.frombuffer(handle.readframes(16000), dtype=np.int16).max() == 32767
+
+
+# ---------------------------------------------------------------------------------------------- the larger experiment
+@pytest.mark.parametrize("mode", ["similar", "normal"])
+def test_the_new_fillings_remove_the_tone_with_real_frames(mode):
+    mixture, _, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    bank = ar.normal_bank([make_clip(seed=s)[1] for s in (5, 6)])
+    cleaned = ar.remove_anomaly(mixture, tone_mask(frames, low=35, high=85), mode=mode, bank=bank)
+    metrics = ar.removal_metrics(cleaned, mixture, tone)
+    assert metrics["anomaly_removed_db"] > 10 and metrics["background_error_db"] < 0
+    untouched = ar.remove_anomaly(mixture, torch.zeros(frames, 128), mode=mode, bank=bank)
+    assert torch.allclose(untouched, mixture, atol=1e-4)
+    if mode == "normal":
+        with pytest.raises(ValueError):
+            ar.remove_anomaly(mixture, tone_mask(frames), mode=mode)
+
+
+def test_the_extra_localisations_and_the_moved_mask():
+    mixture, _, _ = make_clip()
+    detector = _toy_detector()
+    plain = detector.map_and_score(mixture)[0]
+    assert ar.shifted_map(detector, mixture, (0, 4)).shape == plain.shape
+    occlusion = ar.occlusion_map(detector, mixture, block_frames=100, block_bins=64)
+    assert occlusion.shape == plain.shape and occlusion[150, 20] > occlusion[350, 100]  # the block with the tone matters most
+    mask = torch.zeros(80, 40)
+    mask[10:30, 5:15] = 1
+    moved = ar.shifted_mask(mask, seed=1)
+    assert moved.sum() == mask.sum() and (moved * mask).sum() < mask.sum()
+    weighted = ar.fuse_maps({"a": np.array([2.0]), "b": np.array([4.0])}, {"a": 1.0, "b": 1.0}, "avg", {"b": 3.0})
+    assert weighted[0] == pytest.approx(3.5)
+
+
+def test_a_saved_padim_judge_gets_back_its_statistics(tmp_path):
+    from types import SimpleNamespace
+
+    def model():
+        return SimpleNamespace(random_dimensions=torch.nn.Parameter(torch.arange(3), requires_grad=False), gauss_mean=None, gauss_cov=None,
+                               score_mean=None, score_std=None, fit_grid=None, _inference_cache={"old": 1})
+
+    trained = model()
+    trained.gauss_mean, trained.gauss_cov, trained.fit_grid = np.ones((3, 4), np.float32), np.ones((3, 3, 4), np.float32), (2, 2)
+    meta = ar.checkpoint_meta("padim", {"backbone": "BEATs"}, "siren", 0.0, 1, 10)
+    ar.save_checkpoint("padim", trained, tmp_path, meta)
+    fresh = model()
+    assert ar.load_checkpoint("padim", fresh, tmp_path, meta)
+    assert np.array_equal(fresh.gauss_mean, trained.gauss_mean) and fresh.fit_grid == (2, 2) and fresh._inference_cache == {}
+
+
+class _ToyModel(torch.nn.Module):
+    """The energy detector with the interface of a model of the benchmark."""
+
+    def __init__(self):
+        super().__init__()
+        self.inner = EnergyDetector()
+
+    def forward(self, x):
+        maps, scores, _ = self.inner(x)
+        return maps, scores, scores
+
+
+def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monkeypatch):
+    import csv
+    from types import SimpleNamespace
+
+    import benchmark_common
+    import run_envmix
+
+    frames = BEATsFeatureExtractor.fbank_shape(SR * 4)[0]
+    samples, items = [], []
+    for i in range(8):
+        mixture, background, tone = make_clip(seed=i)
+        anomalous = i % 2 == 0
+        samples.append(SimpleNamespace(audio_clip=mixture if anomalous else background, bg_clip=background, anomaly_clip=tone if anomalous else None,
+                                       anomaly_start_idx=24000, anomaly_end_idx=40000, label_clip_level=anomalous))
+        items.append((samples[-1].audio_clip, int(anomalous), tone_mask(frames, low=30, high=90), 0, 0))
+
+    class TestSet:
+        img_shape = (1, frames, 128)
+        dataset = SimpleNamespace(dataset=samples, anomaly_category_mapping={0: "car_horn", 2: "dog", 4: "frog", 6: "dog"})
+
+        def __getitem__(self, i):
+            return items[i]
+
+    class Loader:
+        def __iter__(self):
+            for waveform, label, mask, _, _ in items:
+                yield waveform[None], torch.tensor([label]), mask[None], 0, 0
+
+    train = [make_clip(seed=20 + i)[1] for i in range(6)]
+    monkeypatch.setattr(run_envmix, "build_loaders", lambda *a: (train, TestSet(), None, Loader(), None))
+    monkeypatch.setattr(benchmark_common, "make_model", lambda *a, **k: _ToyModel())
+    monkeypatch.setattr(benchmark_common, "fit_model", lambda *a, **k: None)
+    monkeypatch.setattr(benchmark_common, "set_seed", lambda s: None)
+    base = {**benchmark_common.DEFAULT_CONFIG, "device": "cpu", "knn_beats_checkpoint": "x", "knn_beats_code_dir": "y",
+            "mimii": {"dataset_path": "m"}, "envmix": {"urban_path": "u", "esc50_path": "e", "seeds": [1]}}
+    rows = ar.run_combo(base, "siren", 0.0, 1, 2, tmp_path, (0.95,), modes=("sample", "normal"), main_quantile=0.95, main_mode="sample",
+                        iterations=2, judge="padim", bank_clips=3)
+    assert {r["example"] for r in rows} == {"siren_snr0_car_horn_0", "siren_snr0_dog_2"}
+    first = rows[0]
+    assert {"recovery_patchcore", "recovery_dinomaly", "recovery_padim", "anomaly_seconds", "clip_snr"} <= set(first) and first["anomaly_seconds"] == 1.0
+    assert {r["mask"] for r in rows} == {"patchcore", "dinomaly", "fused", "random", "oracle"}
+    assert {"tta", "tta-area", "occlusion", "occlusion-area", "wavg", "avgx2", "avg+fine", "avg-d1b1"} <= {r["threshold"] for r in rows}
+    folder = tmp_path / "examples" / "siren_snr0_car_horn_0"
+    assert (folder / "13_after_both_iterative.wav").exists() and (folder / "figure.png").exists()
+    with (tmp_path / "blind_key.csv").open() as handle:
+        key = list(csv.DictReader(handle))
+    assert len(key) == 12 and {k["method"] for k in key} == set(ar.BLIND_KEYS)
+    assert (tmp_path / "blind" / "siren_snr0_dog_2" / "F.wav").exists() and (tmp_path / "blind" / "scores.csv").exists()
+
+    import anomaly_removal_report as report
+
+    metrics = tmp_path / "metrics.csv"
+    with metrics.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+        writer.writeheader()
+        writer.writerows(rows)
+    text = report.build_report(metrics)
+    assert "Ranking" in text and "moved mask" in text and "By SNR" in text and "padim" in text
+    assert ar.aggregate_table(rows, ["patchcore", "dinomaly", "padim"]) and ar.summary_table(rows, ["patchcore", "dinomaly", "padim"], "sample")
+
+
+def test_the_statistics_compare_methods_example_by_example_and_choose_on_other_examples():
+    import anomaly_removal_report as report
+
+    def method(values):
+        return {f"e{i}": {"recovery": v} for i, v in enumerate(values)}
+
+    table = {("a", "t", "sample"): method([0.8, 0.9, 0.7, 0.8, 0.9, 0.8]), ("b", "t", "sample"): method([0.2, 0.3, 0.1, float("nan"), 0.2, 0.3]),
+             ("oracle", "truth", "sample"): method([1, 1, 1, 1, 1, 1])}
+    result = report.paired(table, ("a", "t", "sample"), ("b", "t", "sample"))
+    assert result["examples"] == 5 and result["wins"] == 5 and result["low"] > 0.4
+    unseen, seen, share, chosen = report.split_selection(table, splits=50)
+    assert chosen == {("a", "t", "sample"): 1.0} and 0.7 < unseen < 0.9 and share == 1.0  # the oracle is not a choice
+    mean, low, high = report.mean_interval([0.5, 0.5, 0.5])
+    assert mean == low == high == 0.5
