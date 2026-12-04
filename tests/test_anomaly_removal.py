@@ -157,7 +157,7 @@ def test_every_family_of_methods_gives_rows_with_the_control_and_the_files_to_sa
     thresholds = {r["threshold"] for r in rows}
     assert {"q0.95", "area", "rel0.5", "q0.95+fine", "q0.95x2", "truth"} <= thresholds
     assert {"energy", "energy+fine", "energy+iter", "oracle"} <= set(saved)
-    assert {r["mode"] for r in rows} == {"sample", "nmf"} and all(k in ar.AFTER_FILES for k in ("patchcore", "dinomaly", "patchcore+fine", "dinomaly+fine", "fused", "patchcore+iter", "dinomaly+iter", "audiosep", "oracle"))
+    assert {r["mode"] for r in rows} == {"sample", "nmf"} and all(k in ar.AFTER_FILES for k in ("patchcore", "dinomaly", "patchcore+fine", "dinomaly+fine", "fused", "patchcore+iter", "dinomaly+iter", "audiosep", "audiosep-bg", "oracle"))
     oracle = [r for r in rows if r["mask"] == "oracle" and r["mode"] == "nmf"][0]
     assert oracle["anomaly_removed_db"] > 8
 
@@ -168,14 +168,16 @@ def test_a_separator_is_subtracted_and_a_normal_clip_is_left_alone_by_the_iterat
     detector = _toy_detector()
     prompts = []
 
-    def perfect(waveform, prompt):  # a separator that knows the tone
+    def perfect(waveform, prompt):  # a separator that knows the tone and the background
         prompts.append(prompt)
-        return tone
+        return background if prompt == "background noise" else tone
 
     rows = ar.process_example({"energy": detector}, mixture, tone, tone_mask(frames, low=30, high=90).numpy(), "demo", quantiles=(0.95,),
                               modes=("sample",), extras=("iterative",), separator=perfect, prompt="car horn", iterations=2)
-    audiosep = [r for r in rows if r["mask"] == "audiosep"][0]
-    assert audiosep["mode"] == "subtract" and audiosep["anomaly_removed_db"] > 40 and prompts == ["car horn", "car horn"]  # the clip and its control
+    audiosep = [r for r in rows if r["mask"] == "audiosep-class"][0]
+    kept = [r for r in rows if r["mask"] == "audiosep-bg"][0]
+    assert audiosep["mode"] == kept["mode"] == "separate" and audiosep["anomaly_removed_db"] > 40 and kept["anomaly_removed_db"] > 40
+    assert prompts == ["car horn", "car horn", "background noise", "background noise"]  # each: the clip and its control
     iterative = [r for r in rows if r["threshold"] == "q0.95x2"][0]
     normal_clip = make_clip(seed=99)[1]
     cleaned, union = ar.iterative_remove(detector, normal_clip, detector.thresholds[0.95], "sample", 2, float("inf"))
@@ -431,12 +433,14 @@ def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monke
     monkeypatch.setattr(benchmark_common, "set_seed", lambda s: None)
     base = {**benchmark_common.DEFAULT_CONFIG, "device": "cpu", "knn_beats_checkpoint": "x", "knn_beats_code_dir": "y",
             "mimii": {"dataset_path": "m"}, "envmix": {"urban_path": "u", "esc50_path": "e", "seeds": [1]}}
+    records = []
     rows = ar.run_combo(base, "siren", 0.0, 1, 2, tmp_path, (0.95,), modes=("sample", "normal"), main_quantile=0.95, main_mode="sample",
-                        iterations=2, judge="padim", bank_clips=3)
+                        iterations=2, judge="padim", bank_clips=3, normals=3, normals_out=records)
     assert {r["example"] for r in rows} == {"siren_snr0_car_horn_0", "siren_snr0_dog_2"}
     first = rows[0]
     assert {"recovery_patchcore", "recovery_dinomaly", "recovery_padim", "anomaly_seconds", "clip_snr"} <= set(first) and first["anomaly_seconds"] == 1.0
     assert {r["mask"] for r in rows} == {"patchcore", "dinomaly", "fused", "random", "oracle"}
+    assert all(np.isfinite(r["outside_lsd_db"]) for r in rows) and {"top20", "calsoft"} <= {r["threshold"] for r in rows}
     assert {"tta", "tta-area", "occlusion", "occlusion-area", "wavg", "avgx2", "avg+fine", "avg-d1b1"} <= {r["threshold"] for r in rows}
     folder = tmp_path / "examples" / "siren_snr0_car_horn_0"
     assert (folder / "13_after_both_iterative.wav").exists() and (folder / "figure.png").exists()
@@ -452,8 +456,16 @@ def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monke
         writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
+    with (tmp_path / "processed_normals.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["combo", "mask", "threshold", "model", "scores"])
+        writer.writeheader()
+        writer.writerows(records)
+    assert any(r["mask"] == "none" for r in records) and any(r["threshold"] == "top20" for r in records)
+    assert any(np.isfinite(float(r["pctnorm_patchcore"])) for r in rows if r["mode"] == "sample")
     text = report.build_report(metrics)
     assert "Ranking" in text and "moved mask" in text and "By SNR" in text and "padim" in text
+    for heading in ("Methods at the same area", "Against normal clips"):  # the toy truth mask has no pixel AUC, so no localisation table
+        assert heading in text, heading
     assert ar.aggregate_table(rows, ["patchcore", "dinomaly", "padim"]) and ar.summary_table(rows, ["patchcore", "dinomaly", "padim"], "sample")
 
 
@@ -516,3 +528,106 @@ def test_a_batch_that_does_not_fit_in_memory_is_halved():
     clips = [make_clip(seed=s)[0] for s in range(5)]
     assert np.allclose(detector.maps_and_scores(clips, batch_size=8)[1], toy.maps_and_scores(clips)[1], atol=1e-4)
     assert sizes == [5, 4, 2, 2, 1]
+
+
+# ---------------------------------------------------------------------------------------------- from the review of the procedure
+def test_calibrated_maps_are_ranks_within_each_band():
+    import anomaly_removal_extra as extra
+
+    generator = np.random.default_rng(0)
+    normal = [generator.normal(size=(50, 4)) * np.array([1.0, 2.0, 5.0, 10.0]) for _ in range(20)]  # louder bands have larger values
+    table = extra.band_quantile_table(normal)
+    assert table.shape == (101, 4)
+    same_value = np.full((3, 4), 3.0)  # the same raw value is unusual in a quiet band and usual in a loud one
+    ranks = extra.calibrate_map(same_value, table)
+    assert ranks[0, 0] > 0.99 and ranks[0, 3] < 0.7 and np.all(np.diff(ranks[0]) < 0)
+    assert extra.calibrate_map(np.full((1, 4), 1e6), table).min() == 1.0 and extra.calibrate_map(np.full((1, 4), -1e6), table).max() == 0.0
+    gain = extra.soft_gain(np.array([0.5, 0.9, 0.945, 0.99, 1.0]))
+    assert gain.tolist() == pytest.approx([0.0, 0.0, 0.5, 1.0, 1.0])
+
+
+def test_aupro_gives_every_region_the_same_weight():
+    import anomaly_removal_extra as extra
+
+    truth = np.zeros((40, 40), bool)
+    truth[5:25, 5:25] = True  # a big region
+    truth[35:37, 35:37] = True  # a tiny one
+    good = truth.astype(float) + np.random.default_rng(0).normal(scale=0.01, size=truth.shape)
+    assert extra.aupro(good, truth) > 0.95
+    only_big = np.zeros(truth.shape)
+    only_big[5:25, 5:25] = 1.0
+    assert 0.4 < extra.aupro(only_big + np.random.default_rng(1).normal(scale=0.01, size=truth.shape), truth) < 0.6  # half of the regions
+    assert np.isnan(extra.aupro(good, np.zeros_like(truth)))
+    assert extra.aupro(np.random.default_rng(2).random(truth.shape), truth) < 0.4
+
+
+def test_the_damage_metrics_separate_where_the_background_changed():
+    import anomaly_removal_extra as extra
+
+    generator = torch.Generator().manual_seed(0)
+    reference = torch.rand(30, 40, generator=generator) + 0.5
+    zone = torch.zeros(30, 40, dtype=torch.bool)
+    zone[:, 10:20] = True
+    untouched = extra.damage_metrics(reference.clone(), reference, zone)
+    assert untouched["outside_lsd_db"] < 1e-6 and untouched["inside_band_db"] < 1e-6
+    changed_inside = reference.clone()
+    changed_inside[:, 10:20] *= 2.0  # +6 dB in the zone only
+    result = extra.damage_metrics(changed_inside, reference, zone)
+    assert result["outside_lsd_db"] < 1e-6 and result["inside_band_db"] == pytest.approx(6.02, abs=0.1)
+    changed_outside = reference.clone()
+    changed_outside[:, :10] *= 2.0
+    assert extra.damage_metrics(changed_outside, reference, zone)["outside_lsd_db"] > 1.0
+    shuffled = reference.clone()
+    shuffled[:, 10:20] = reference[:, 10:20].flip(1)  # the same cells in another order: the band levels do not change
+    assert extra.damage_metrics(shuffled, reference, zone)["inside_band_db"] < 2.0
+
+
+def test_nne_keeps_what_the_normal_dictionary_explains_and_removes_the_rest():
+    mixture, _, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    bank = ar.normal_bank([make_clip(seed=s)[1] for s in (5, 6, 7)])
+    cleaned = ar.remove_anomaly(mixture, tone_mask(frames, low=35, high=85), mode="nne", bank=bank)
+    assert ar.removal_metrics(cleaned, mixture, tone)["anomaly_removed_db"] > 8
+    untouched = ar.remove_anomaly(mixture, torch.zeros(frames, 128), mode="nne", bank=bank)
+    assert torch.allclose(untouched, mixture, atol=1e-4)
+    with pytest.raises(ValueError):
+        ar.remove_anomaly(mixture, tone_mask(frames), mode="nne")
+    assert ar.normal_dictionary(bank) is ar.normal_dictionary(bank)  # learned once
+
+
+def test_the_equal_area_calibrated_and_processed_normal_methods_run_on_a_clip():
+    mixture, background, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    detector = _toy_detector()
+    maps = [detector.map_and_score(make_clip(seed=s)[1])[0] for s in range(1, 8)]
+    import anomaly_removal_extra as extra
+
+    detector.calibration = extra.band_quantile_table(maps)
+    normals = [make_clip(seed=s)[1] for s in (30, 31, 32)]
+    kinds = ("areas", "calibrated", "random")
+    processed = ar.process_normals({"energy": detector}, normals, (0.95,), 0.95, "sample", kinds, None)
+    assert ("energy", "top20", "energy") in processed and ("energy", "cal0.95", "energy") in processed and processed[("energy", "top20", "energy")].shape == (3,)
+    assert ("oracle", "truth", "energy") not in processed and ("energy", "area", "energy") not in processed  # they need the truth
+    rows = ar.process_example({"energy": detector}, mixture, tone, tone_mask(frames, low=30, high=90).numpy(), "demo", quantiles=(0.95,),
+                              modes=("sample",), extras=kinds, processed=processed)
+    names = {(r["mask"], r["threshold"]) for r in rows}
+    assert {("energy", f"top{a}") for a in (10, 20, 30, 40, 50)} <= names and ("random", "energy-top20-moved") in names and ("energy", "calsoft") in names
+    top = {r["threshold"]: r for r in rows if r["mask"] == "energy" and r["threshold"].startswith("top")}
+    assert top["top10"]["mask_fraction"] < top["top30"]["mask_fraction"] < top["top50"]["mask_fraction"]
+    assert all(np.isfinite(r["outside_lsd_db"]) for r in rows) and all("loc_aupro" in r for r in rows if r["mask"] == "energy")
+    assert 0.0 <= top["top20"]["pctnorm_energy"] <= 1.0
+    moved = [r for r in rows if r["mask"] == "random"][0]
+    assert moved["anomaly_removed_db"] < top["top20"]["anomaly_removed_db"]  # the right place removes more than the wrong one
+
+
+def test_the_report_numbers_for_normals_and_groups():
+    import anomaly_removal_report as report
+
+    assert report.auroc([3, 4], [1, 2]) == 1.0 and report.auroc([1, 2], [1, 2]) == 0.5 and np.isnan(report.auroc([], [1]))
+    rows = {("a", "t", "sample"): {}, ("b", "t", "sample"): {}}
+    for i in range(6):
+        background = "x" if i < 3 else "y"
+        rows[("a", "t", "sample")][f"e{i}"] = {"recovery": 0.8, "background": background}
+        rows[("b", "t", "sample")][f"e{i}"] = {"recovery": 0.2 + 0.1 * (background == "y"), "background": background}
+    held = report.leave_one_group_out(rows)
+    assert {h["held_out"] for h in held} == {"x", "y"} and all(h["chosen"] == ("a", "t", "sample") and h["on_held_out"] == pytest.approx(0.8) for h in held)
