@@ -51,7 +51,7 @@ FILLS = ("cap", "replace", "sample", "nmf", "similar", "normal", "nne")
 #: an error in dB is never reported below this: a clip left untouched has an error of -200 dB that would ruin every average
 DB_FLOOR = -40.0
 #: the optional families of methods of process_example
-EXTRAS = ("adaptive", "fine", "fusion", "iterative", "shift", "occlusion", "random", "grid", "areas", "calibrated")
+EXTRAS = ("adaptive", "fine", "fusion", "iterative", "shift", "occlusion", "random", "grid", "areas", "calibrated", "ceiling")
 #: the areas (share of the spectrogram) of the equal-area comparison
 AREAS = (0.1, 0.2, 0.3, 0.4, 0.5)
 
@@ -93,6 +93,11 @@ More methods and checks:
 * `padim` is the judge: it scores the cleaned clips and never makes a mask, so its recovery does not favour any method.
 * `report.md`: intervals, paired comparisons, breakdown by SNR, background and length of the anomaly, and the choice of the method on
   one half of the examples checked on the other half. `blind/` and `blind_key.csv`: the blind listening test.
+
+Ceiling of the filling (`ceiling`): `q0.95+truefill`, `avg+truefill` and `truth+truefill` fill the same masks with the cells of the true
+background (known in the test): the best any filling could do with those masks. `ceiling reference` replaces the whole clip by the true
+background and must give a recovery of 1 (a check of the measure). If a mask with the true filling recovers much more than with `sample`,
+the filling is the limit; if not, the limit is in the mask (the anomaly outside it) or in how the models score the clips.
 
 From the review of the procedure:
 
@@ -589,6 +594,19 @@ def _fixed_apply(mask: torch.Tensor, bank=None):
     return lambda w, mode: (remove_from_stft(w, mask, mode=mode, bank=bank), mask)
 
 
+def _truefill_apply(mask: torch.Tensor, reference: torch.Tensor):
+    """The ceiling of any filling: the masked cells take the cells of the TRUE background (known in the test). What the masks could
+    achieve with a perfect filling; applied to the background itself it changes nothing."""
+    def apply(w, mode):
+        spectrum, window = _stft(w)
+        true_spectrum = _stft(reference)[0]
+        m = mask.clamp(0, 1)
+        cleaned = torch.istft(spectrum * (1 - m) + true_spectrum * m, N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True,
+                              length=w.shape[0])
+        return cleaned, mask
+    return apply
+
+
 def _fine_apply(coarse: torch.Tensor, margin_db: float, bank=None):
     def apply(w, mode):
         mask = refine_mask(w, coarse, margin_db)
@@ -651,7 +669,8 @@ def _limits(scorers: dict[str, Detector], normal_quantile: float) -> dict[str, f
 
 def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: dict[str, np.ndarray], truth_mask: np.ndarray | None,
                    quantiles: tuple[float, ...], main_q: float, main_mode: str, extras: tuple[str, ...], bank, limits: dict[str, float],
-                   iterations: int, relative: float, margin_db: float, separator=None, prompt: str = "") -> list[dict]:
+                   iterations: int, relative: float, margin_db: float, separator=None, prompt: str = "",
+                   reference: torch.Tensor | None = None) -> list[dict]:
     """The methods applied to one clip: ``{"mask", "threshold", "apply", "loc", "key", "fills"}`` each. Without ``truth_mask`` (a normal
     clip put through the same procedure) the methods that need it (the true area, the oracle) are left out."""
     truth = None if truth_mask is None else torch.as_tensor(truth_mask).float()
@@ -678,6 +697,8 @@ def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: 
             add(name, "area", fixed(maps_to_mask(tensor, tau)), where(amap, tau))
         main_mask = maps_to_mask(tensor, detector.thresholds[main_q])
         main_fraction = float((amap > detector.thresholds[main_q]).mean())
+        if "ceiling" in extras and reference is not None:
+            add(name, f"q{main_q:g}+truefill", _truefill_apply(on_stft(main_mask), reference), fills=("truefill",))
         if "adaptive" in extras:
             tau = adaptive_threshold(amap, relative)
             add(name, f"rel{relative:g}", fixed(maps_to_mask(tensor, tau)), where(amap, tau))
@@ -717,6 +738,8 @@ def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: 
             add("fused", label_, fixed(maps_to_mask(torch.as_tensor(fused), 1.0)), where(fused, 1.0), "fused" if label_ == "avg" else None)
         average_map = fuse_maps(own, taus, "avg")
         average = torch.as_tensor(average_map)
+        if "ceiling" in extras and reference is not None:
+            add("fused", "avg+truefill", _truefill_apply(on_stft(maps_to_mask(average, 1.0)), reference), fills=("truefill",))
         if "fine" in extras:
             add("fused", "avg+fine", _fine_apply(on_stft(maps_to_mask(average, 1.0)), margin_db, bank), key="fused+fine")
         if "iterative" in extras:
@@ -733,6 +756,10 @@ def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: 
                     add("random", f"fused-top{round(100 * area)}-moved", fixed(shifted_mask(mask)), fills=only_main)
     if truth is not None:
         add("oracle", "truth", fixed(maps_to_mask(truth, 0.5)), key="oracle")
+        if "ceiling" in extras and reference is not None:
+            add("oracle", "truth+truefill", _truefill_apply(on_stft(maps_to_mask(truth, 0.5)), reference), fills=("truefill",))
+    if "ceiling" in extras and reference is not None:  # the check of the measure: all the clip replaced by the true background must give 1
+        add("ceiling", "reference", _truefill_apply(torch.ones(N_FFT // 2 + 1, frames), reference), fills=("truefill",))
     if separator is not None:
         add("audiosep-class", "text", _separator_apply(separator, prompt, False), key="audiosep", fills=("separate",))
         add("audiosep-bg", "background noise", _separator_apply(separator, "background noise", True), key="audiosep-bg", fills=("separate",))
@@ -777,7 +804,9 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
     controls: methods compared at the same area), ``calibrated`` (the map as the rank of each pixel among the normal pixels of its band,
     as a hard mask and as a gradual gain, no dilation). ``separator``: AudioSep, subtracting the source of the class of the anomaly
     (uses the label) and keeping what it extracts with the prompt "background noise". ``judges`` score the cleaned clips but make no
-    mask. ``bank``: frames of normal clips for the ``normal`` and ``nne`` fillings. ``processed``: the scores of normal clips put through
+    mask. ``ceiling``: the same masks filled with the true background (``truefill``, the best any filling could do), and the clip replaced
+    entirely by it (``ceiling reference``, which must give a recovery of 1: a check of the measure). ``bank``: frames of normal clips for
+    the ``normal`` and ``nne`` fillings. ``processed``: the scores of normal clips put through
     the same procedure (see :func:`process_normals`), for ``pctnorm_<model>``.
 
     Each cleaned clip is judged against the background inside the clip (``mixture - anomaly``) and scored again by every model. As a
@@ -797,7 +826,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         reference_scores[name] = detector.map_and_score(reference)[1]
     limits = _limits(scorers, normal_quantile)
     variants = build_variants(detectors, mixture, maps, truth_mask, quantiles, main_q, main_mode, extras, bank, limits, iterations, relative,
-                              margin_db, separator, prompt)
+                              margin_db, separator, prompt, reference)
     mixture_sdr = si_sdr(mixture, reference)
     reference_energy = float(reference.double() @ reference.double())
     reference_magnitude = _stft(reference)[0].abs()

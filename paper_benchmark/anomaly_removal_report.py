@@ -32,7 +32,7 @@ def _number(value) -> float:
 def load(path: Path) -> tuple[list[str], dict[tuple, dict[str, dict]]]:
     """The models that score, and ``{method: {example: values}}``."""
     with Path(path).open(encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
+        rows = [r for r in csv.DictReader(handle) if None not in r.values()]  # a line cut off while the file was being written is dropped
     models = [k[len("recovery_"):] for k in rows[0] if k.startswith("recovery_")] if rows else []
     table: dict[tuple, dict[str, dict]] = {}
     for row in rows:
@@ -144,7 +144,8 @@ def load_processed(path: Path) -> dict[tuple, np.ndarray]:
     if not Path(path).exists():
         return {}
     with Path(path).open(encoding="utf-8") as handle:
-        return {(r["combo"], r["mask"], r["threshold"], r["model"]): np.array([float(v) for v in r["scores"].split()]) for r in csv.DictReader(handle)}
+        return {(r["combo"], r["mask"], r["threshold"], r["model"]): np.array([float(v) for v in r["scores"].split()])
+                for r in csv.DictReader(handle) if None not in r.values()}
 
 
 def against_processed(table, processed, models) -> dict[tuple, dict[str, float]]:
@@ -230,6 +231,50 @@ def equal_area_section(table, stats) -> list[str]:
                     "moved: removed (dB)", "recovery - moved", "removed - moved (dB)"], lines), ""]
 
 
+def ceiling_section(table, stats) -> list[str]:
+    """The same masks with the true background as filling (the ceiling of any filling) against ``sample``."""
+    lines = []
+    for method in sorted(m for m in table if m[2] == "truefill" and m[0] != "ceiling"):
+        base = (method[0], method[1].replace("+truefill", ""), "sample")
+        if base not in table:
+            continue
+        r = paired(table, method, base)
+        removed = [v["removed"] for v in table[method].values()]
+        lines.append([f"{method[0]} {base[1]}", f"{stats[base][0]:.2f}", f"{stats[method][0]:.2f}", f"{r['difference']:+.2f} [{r['low']:+.2f}, {r['high']:+.2f}]",
+                      f"{_median([v['removed'] for v in table[base].values()]):.1f}", f"{_median(removed):.1f}"])
+    check = [m for m in table if m[0] == "ceiling"]
+    if not lines and not check:
+        return []
+    out = ["## Ceiling of the filling", "",
+           "The same masks, filled with the cells of the true background (known in the test) instead of `sample`: the best any filling could do. "
+           "If the recovery is much higher, the filling is the limit; if it stays low, the limit is in the mask (the anomaly outside it) or in how "
+           "the models score the clips.", ""]
+    if lines:
+        out += [_table(["mask", "recovery with sample", "recovery with the true background", "difference", "removed (dB), sample", "removed (dB), true background"], lines), ""]
+    if check:
+        value = stats[check[0]][0]
+        out += [f"Check of the measure: the clip entirely replaced by the true background gives a recovery of {value:.2f} (it must be 1).", ""]
+    return out
+
+
+def subset_section(table, models) -> list[str]:
+    """The methods where a removal makes sense: a short anomaly (under 2 s) and the anomaly not quieter than the background (SNR up to 0 dB)."""
+    ranked = sorted((m for m in table if m[2] == REFERENCE[2] and m[0] not in ("random", "ceiling")),
+                    key=lambda m: -np.nan_to_num(mean_interval([v["recovery"] for v in table[m].values()])[0], nan=-9))[:8]
+    oracle = [m for m in table if m[0] == "oracle" and m[2] == REFERENCE[2]]
+    lines = []
+    subsets = (("short anomaly, SNR <= 0", lambda v: v["seconds"] < 2 and v["clip_snr"] <= 0), ("longer anomaly, SNR <= 0", lambda v: v["seconds"] >= 2 and v["clip_snr"] <= 0),
+               ("SNR > 0", lambda v: v["clip_snr"] > 0))
+    for m in ranked + oracle:
+        cells = [_name(m)]
+        for _, keep in subsets:
+            values = [v["recovery"] for v in table[m].values() if keep(v) and np.isfinite(v["recovery"])]
+            cells.append(f"{np.mean(values):.2f} ({len(values)})" if values else "-")
+        lines.append(cells)
+    return ["## Where a removal makes sense", "", "Mean recovery (number of examples) for the best methods.", "",
+            _table(["method"] + [name for name, _ in subsets], lines), ""]
+
+
 def build_report(path: Path, top: int = 25) -> str:
     models, table = load(path)
     if not table:
@@ -256,6 +301,8 @@ def build_report(path: Path, top: int = 25) -> str:
     out += [_table(["method", "examples", "recovery"] + [f"{k}" for k in models] + ["removed (dB, median)", "outside lsd (dB, median)", "area",
                    f"difference from {_name(reference)} (wins / losses)"], lines), ""]
     out += equal_area_section(table, stats)
+    out += ceiling_section(table, stats)
+    out += subset_section(table, models)
     controls = [(m, ("random", f"{m[0]}-moved", m[2])) for m in table if m[1] == "q0.95"]
     controls = [(m, c) for m, c in controls if c in table]
     if controls:

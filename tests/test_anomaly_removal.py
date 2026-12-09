@@ -157,7 +157,7 @@ def test_every_family_of_methods_gives_rows_with_the_control_and_the_files_to_sa
     thresholds = {r["threshold"] for r in rows}
     assert {"q0.95", "area", "rel0.5", "q0.95+fine", "q0.95x2", "truth"} <= thresholds
     assert {"energy", "energy+fine", "energy+iter", "oracle"} <= set(saved)
-    assert {r["mode"] for r in rows} == {"sample", "nmf"} and all(k in ar.AFTER_FILES for k in ("patchcore", "dinomaly", "patchcore+fine", "dinomaly+fine", "fused", "patchcore+iter", "dinomaly+iter", "audiosep", "audiosep-bg", "oracle"))
+    assert {r["mode"] for r in rows} == {"sample", "nmf", "truefill"} and all(k in ar.AFTER_FILES for k in ("patchcore", "dinomaly", "patchcore+fine", "dinomaly+fine", "fused", "patchcore+iter", "dinomaly+iter", "audiosep", "audiosep-bg", "oracle"))
     oracle = [r for r in rows if r["mask"] == "oracle" and r["mode"] == "nmf"][0]
     assert oracle["anomaly_removed_db"] > 8
 
@@ -439,7 +439,7 @@ def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monke
     assert {r["example"] for r in rows} == {"siren_snr0_car_horn_0", "siren_snr0_dog_2"}
     first = rows[0]
     assert {"recovery_patchcore", "recovery_dinomaly", "recovery_padim", "anomaly_seconds", "clip_snr"} <= set(first) and first["anomaly_seconds"] == 1.0
-    assert {r["mask"] for r in rows} == {"patchcore", "dinomaly", "fused", "random", "oracle"}
+    assert {r["mask"] for r in rows} == {"patchcore", "dinomaly", "fused", "random", "oracle", "ceiling"}
     assert all(np.isfinite(r["outside_lsd_db"]) for r in rows) and {"top20", "calsoft"} <= {r["threshold"] for r in rows}
     assert {"tta", "tta-area", "occlusion", "occlusion-area", "wavg", "avgx2", "avg+fine", "avg-d1b1"} <= {r["threshold"] for r in rows}
     folder = tmp_path / "examples" / "siren_snr0_car_horn_0"
@@ -631,3 +631,38 @@ def test_the_report_numbers_for_normals_and_groups():
         rows[("b", "t", "sample")][f"e{i}"] = {"recovery": 0.2 + 0.1 * (background == "y"), "background": background}
     held = report.leave_one_group_out(rows)
     assert {h["held_out"] for h in held} == {"x", "y"} and all(h["chosen"] == ("a", "t", "sample") and h["on_held_out"] == pytest.approx(0.8) for h in held)
+
+
+def test_the_ceiling_fills_the_masks_with_the_true_background():
+    mixture, background, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    detector = _toy_detector()
+    reference = mixture - tone
+    stft_frames = ar.stft_frames(mixture.shape[0])
+    whole = ar._truefill_apply(torch.ones(ar.N_FFT // 2 + 1, stft_frames), reference)(mixture, "truefill")[0]
+    assert torch.allclose(whole, reference, atol=1e-4)
+    half = torch.zeros(ar.N_FFT // 2 + 1, stft_frames)
+    half[:, : stft_frames // 2] = 1.0
+    cleaned = ar._truefill_apply(half, reference)(mixture, "truefill")[0]
+    assert torch.allclose(ar._truefill_apply(half, reference)(reference, "truefill")[0], reference, atol=1e-4)  # nothing changes on the background
+    assert ar.removal_metrics(cleaned, mixture, tone)["anomaly_removed_db"] > 3  # the tone (1.5-2.5 s) is in the filled half
+    rows = ar.process_example({"energy": detector}, mixture, tone, tone_mask(frames, low=30, high=90).numpy(), "demo", quantiles=(0.95,),
+                              modes=("sample",), extras=("ceiling",))
+    by = {(r["mask"], r["threshold"], r["mode"]): r for r in rows}
+    assert by[("ceiling", "reference", "truefill")]["recovery_energy"] == pytest.approx(1.0, abs=0.02)
+    assert ("oracle", "truth+truefill", "truefill") in by and ("energy", "q0.95+truefill", "truefill") in by
+    assert by[("oracle", "truth+truefill", "truefill")]["recovery_energy"] >= by[("oracle", "truth", "sample")]["recovery_energy"] - 0.05
+
+
+def test_the_report_shows_the_ceiling_and_the_subsets():
+    import anomaly_removal_report as report
+
+    def rows(recovery, seconds, snr):
+        return {f"e{i}": {"recovery": recovery, "removed": 30.0, "area": 0.4, "seconds": seconds, "clip_snr": snr, "background": "a", "combo": "a:0",
+                          "outside": 1.0, "inside": 1.0, "auc": 0.8, "aupro": 0.3, "iou": 0.4, "raw": {}} for i in range(4)}
+
+    table = {("m", "q0.95", "sample"): rows(0.4, 1.0, 0.0), ("m", "q0.95+truefill", "truefill"): rows(0.9, 1.0, 0.0), ("ceiling", "reference", "truefill"): rows(1.0, 1.0, 0.0),
+             ("oracle", "truth", "sample"): rows(0.5, 3.0, 6.0)}
+    stats = {k: report.mean_interval([v["recovery"] for v in table[k].values()]) for k in table}
+    text = "\n".join(report.ceiling_section(table, stats) + report.subset_section(table, ["m"]))
+    assert "+0.50" in text and "must be 1" in text and "Where a removal makes sense" in text
