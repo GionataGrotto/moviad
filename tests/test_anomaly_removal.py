@@ -434,8 +434,9 @@ def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monke
     base = {**benchmark_common.DEFAULT_CONFIG, "device": "cpu", "knn_beats_checkpoint": "x", "knn_beats_code_dir": "y",
             "mimii": {"dataset_path": "m"}, "envmix": {"urban_path": "u", "esc50_path": "e", "seeds": [1]}}
     records = []
-    rows = ar.run_combo(base, "siren", 0.0, 1, 2, tmp_path, (0.95,), modes=("sample", "normal"), main_quantile=0.95, main_mode="sample",
-                        iterations=2, judge="padim", bank_clips=3, normals=3, normals_out=records)
+    rows = ar.run_combo(base, "siren", 0.0, 1, 2, tmp_path, (0.95,), modes=("sample", "normal", "inpaint"), main_quantile=0.95, main_mode="sample",
+                        iterations=2, judge="padim", bank_clips=3, normals=3, normals_out=records, inpaint_steps=2)
+    assert {"inpaint", "normal", "truefill"} <= {r["mode"] for r in rows}
     assert {r["example"] for r in rows} == {"siren_snr0_car_horn_0", "siren_snr0_dog_2"}
     first = rows[0]
     assert {"recovery_patchcore", "recovery_dinomaly", "recovery_padim", "anomaly_seconds", "clip_snr"} <= set(first) and first["anomaly_seconds"] == 1.0
@@ -666,3 +667,57 @@ def test_the_report_shows_the_ceiling_and_the_subsets():
     stats = {k: report.mean_interval([v["recovery"] for v in table[k].values()]) for k in table}
     text = "\n".join(report.ceiling_section(table, stats) + report.subset_section(table, ["m"]))
     assert "+0.50" in text and "must be 1" in text and "Where a removal makes sense" in text
+
+
+# ---------------------------------------------------------------------------------------------- the trained inpainter
+def _tiny_inpainter(steps=120):
+    import anomaly_inpainter as ai
+
+    clips = [make_clip(seed=40 + i)[1] for i in range(6)]
+    logs = torch.stack([torch.log(ar._stft(c)[0].abs() + 1e-5) for c in clips])
+    return ai.train_inpainter(logs, torch.device("cpu"), steps=steps, batch=4, channels=(8, 16), log=None), logs
+
+
+def test_the_training_masks_have_the_expected_shapes():
+    import anomaly_inpainter as ai
+
+    rng = np.random.default_rng(0)
+    masks = [ai.random_mask(257, 401, rng) for _ in range(50)]
+    coverage = np.array([float(m.mean()) for m in masks])
+    assert all(m.shape == (257, 401) for m in masks) and coverage.min() > 0 and coverage.max() <= 1.0
+    assert any(float(m.sum(dim=0).max()) == 257 for m in masks)  # some cover all the frequencies of a stretch of time
+
+
+def test_the_inpainter_fills_the_tone_with_background_and_leaves_the_rest(tmp_path):
+    import anomaly_inpainter as ai
+
+    inpainter, logs = _tiny_inpainter()
+    mixture, background, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    resources = ar.FillResources(inpainter=inpainter)
+    mask = tone_mask(frames, low=35, high=85)
+    cleaned = ar.remove_anomaly(mixture, mask, mode="inpaint", bank=resources)
+    assert cleaned.shape == mixture.shape and torch.isfinite(cleaned).all()
+    assert ar.removal_metrics(cleaned, mixture, tone)["anomaly_removed_db"] > 6
+    assert torch.equal(ar.remove_anomaly(mixture, torch.zeros(frames, 128), mode="inpaint", bank=resources), mixture)
+    with pytest.raises(ValueError):
+        ar.remove_anomaly(mixture, mask, mode="inpaint")
+    meta = {"background": "noise", "snr": 0.0, "seed": 1, "train_size": 6}
+    saved = ai.load_or_train(logs, torch.device("cpu"), tmp_path, meta, steps=5, log=None, channels=(8, 16))
+    loaded = ai.load_or_train(logs, torch.device("cpu"), tmp_path, meta, steps=5, log=None, channels=(8, 16))
+    probe = torch.log(ar._stft(mixture)[0].abs() + 1e-5)
+    hard = ar.to_stft_grid(mask, ar.stft_frames(mixture.shape[0]))
+    assert torch.allclose(saved.predict(probe, hard), loaded.predict(probe, hard), atol=1e-5)
+    visible = hard <= 0.5
+    assert torch.allclose(saved.predict(probe, hard)[visible], probe[visible])  # the visible cells are not touched
+
+
+def test_the_inpaint_filling_runs_in_the_experiment():
+    inpainter, _ = _tiny_inpainter(steps=20)
+    mixture, _, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    detector = _toy_detector()
+    rows = ar.process_example({"energy": detector}, mixture, tone, tone_mask(frames, low=30, high=90).numpy(), "demo", quantiles=(0.95,),
+                              modes=("sample", "inpaint"), extras=("ceiling",), bank=ar.FillResources(inpainter=inpainter))
+    assert {r["mode"] for r in rows} == {"sample", "inpaint", "truefill"}
+    assert all(np.isfinite(r["anomaly_removed_db"]) for r in rows)

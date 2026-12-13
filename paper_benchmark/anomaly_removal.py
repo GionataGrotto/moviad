@@ -47,7 +47,7 @@ AFTER_FILES = {"patchcore": "2_after_patchcore.wav", "dinomaly": "3_after_dinoma
                "audiosep-bg": "19_after_audiosep_background.wav"}
 #: the methods of the blind listening test
 BLIND_KEYS = ("patchcore", "dinomaly", "fused", "patchcore+iter", "fused+iter", "oracle")
-FILLS = ("cap", "replace", "sample", "nmf", "similar", "normal", "nne")
+FILLS = ("cap", "replace", "sample", "nmf", "similar", "normal", "nne", "inpaint")
 #: an error in dB is never reported below this: a clip left untouched has an error of -200 dB that would ruin every average
 DB_FLOOR = -40.0
 #: the optional families of methods of process_example
@@ -93,6 +93,10 @@ More methods and checks:
 * `padim` is the judge: it scores the cleaned clips and never makes a mask, so its recovery does not favour any method.
 * `report.md`: intervals, paired comparisons, breakdown by SNR, background and length of the anomaly, and the choice of the method on
   one half of the examples checked on the other half. `blind/` and `blind_key.csv`: the blind listening test.
+
+Filling `inpaint`: a small U-Net trained, for each background, on its normal training clips with random masks; it predicts the
+magnitude of the masked cells from the cells around them (the phase is made consistent by Griffin-Lim). It is meant for what copying
+frames of the clip (`sample`) does badly: backgrounds that change in time and long anomalies. The mask is still the one of the model.
 
 Ceiling of the filling (`ceiling`): `q0.95+truefill`, `avg+truefill` and `truth+truefill` fill the same masks with the cells of the true
 background (known in the test): the best any filling could do with those masks. `ceiling reference` replaces the whole clip by the true
@@ -294,6 +298,39 @@ def normal_bank(clips) -> torch.Tensor:
     return torch.cat([_stft(clip.float())[0] for clip in clips], dim=1)
 
 
+class FillResources:
+    """What some fillings need besides the clip: ``bank`` (frames of normal clips: ``normal``, ``nne``) and ``inpainter`` (an
+    ``anomaly_inpainter.Inpainter`` trained on the normal clips of the background: ``inpaint``). Passed where a bank is expected."""
+
+    def __init__(self, bank: torch.Tensor | None = None, inpainter=None):
+        self.bank, self.inpainter = bank, inpainter
+
+
+def _sampled_spectrum(spectrum: torch.Tensor, magnitude: torch.Tensor, unmasked: torch.Tensor, min_background_frames: int) -> torch.Tensor:
+    """For every cell, the complex value of the same frequency in a random frame outside the mask (the quietest frames if few are left)."""
+    generator = torch.Generator().manual_seed(0)
+    quiet = magnitude.argsort(dim=1)[:, : max(min_background_frames, magnitude.shape[1] // 5)]
+    weights = torch.where(unmasked, 1.0, 0.0)
+    few = unmasked.sum(dim=1) < min_background_frames
+    weights[few] = 0.0
+    weights[few[:, None].expand_as(weights) & torch.zeros_like(weights, dtype=torch.bool).scatter(1, quiet, True)] = 1.0
+    source = torch.multinomial(weights, magnitude.shape[1], replacement=True, generator=generator)  # (freq, frames)
+    return torch.gather(spectrum, 1, source)
+
+
+def inpaint_spectrum(spectrum: torch.Tensor, mask: torch.Tensor, inpainter, sampled: torch.Tensor, window: torch.Tensor, length: int,
+                     iterations: int = 16) -> torch.Tensor:
+    """The masked cells get the magnitude the inpainter predicts; their phase starts from ``sampled`` and is made consistent with the
+    rest of the clip by a few Griffin-Lim rounds that keep the visible cells as they are."""
+    magnitude = torch.exp(inpainter.predict(torch.log(spectrum.abs() + 1e-5), mask)).clamp_min(0)
+    filled = spectrum * (1 - mask) + torch.polar(magnitude, torch.angle(sampled)) * mask
+    for _ in range(iterations):
+        rebuilt = torch.stft(torch.istft(filled, N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True, length=length),
+                             N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True, return_complex=True)
+        filled = spectrum * (1 - mask) + torch.polar(magnitude, torch.angle(rebuilt)) * mask
+    return filled
+
+
 def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_frames: int = 5, mode: str = "replace",
                      bank: torch.Tensor | None = None) -> torch.Tensor:
     """The waveform with the masked cells of its STFT (``mask``: ``(n_fft/2 + 1, frames)`` in [0, 1]) filled with a background estimate.
@@ -305,14 +342,27 @@ def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_
     magnitude of the masked cells is predicted by a low-rank model fitted on the cells outside the mask (the phase is the one of
     ``"sample"``); ``"similar"``: each masked frame takes the unmasked frame of the clip that looks most like its surroundings;
     ``"normal"``: the same, choosing among the frames of normal training clips (``bank``, brought to the level of the clip);
-    ``"nne"``: the cells of the mask keep only the share that a dictionary of normal clips (``bank``) explains, with the original phase.
+    ``"nne"``: the cells of the mask keep only the share that a dictionary of normal clips (``bank``) explains, with the original phase;
+    ``"inpaint"``: the magnitude of the masked cells is predicted by an inpainter trained on the normal clips of the background
+    (``bank`` is then a :class:`FillResources` with it), the phase made consistent by Griffin-Lim. ``bank`` may be a :class:`FillResources`.
     """
     if mode not in FILLS:
         raise ValueError(f"mode must be one of {FILLS}, got {mode!r}")
+    inpainter = None
+    if isinstance(bank, FillResources):
+        bank, inpainter = bank.bank, bank.inpainter
     spectrum, window = _stft(waveform)
     magnitude, phase = spectrum.abs(), torch.angle(spectrum)
     mask = mask.clamp(0, 1)
     unmasked = mask < 0.5
+    if mode == "inpaint":
+        if inpainter is None:
+            raise ValueError("the 'inpaint' filling needs an inpainter (FillResources(inpainter=...))")
+        if not bool((mask > 0).any()):
+            return waveform.clone()
+        sampled = _sampled_spectrum(spectrum, magnitude, unmasked, min_background_frames)
+        filled = inpaint_spectrum(spectrum, mask, inpainter, sampled, window, waveform.shape[0])
+        return torch.istft(filled, N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True, length=waveform.shape[0])
     if mode in ("similar", "normal"):
         if mode == "normal":
             if bank is None:
@@ -339,14 +389,7 @@ def remove_from_stft(waveform: torch.Tensor, mask: torch.Tensor, min_background_
         return torch.istft(spectrum * (1 - mask * (1 - keep)), N_FFT, hop_length=HOP, win_length=WIN_LENGTH, window=window, center=True,
                            length=waveform.shape[0])
     if mode in ("sample", "nmf"):
-        generator = torch.Generator().manual_seed(0)
-        quiet = magnitude.argsort(dim=1)[:, : max(min_background_frames, magnitude.shape[1] // 5)]  # the quietest frames, if the mask leaves few
-        weights = torch.where(unmasked, 1.0, 0.0)
-        few = unmasked.sum(dim=1) < min_background_frames
-        weights[few] = 0.0
-        weights[few[:, None].expand_as(weights) & torch.zeros_like(weights, dtype=torch.bool).scatter(1, quiet, True)] = 1.0
-        source = torch.multinomial(weights, magnitude.shape[1], replacement=True, generator=generator)  # (freq, frames)
-        sampled = torch.gather(spectrum, 1, source)
+        sampled = _sampled_spectrum(spectrum, magnitude, unmasked, min_background_frames)
         mixed = spectrum * (1 - mask) + sampled * mask
         if mode == "nmf":
             model = nmf_magnitude(magnitude, unmasked.float())
@@ -1047,7 +1090,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
               models_dir: Path | None = None, retrain: bool = False, modes: tuple[str, ...] = ("sample", "replace", "cap", "nmf"),
               main_quantile: float | None = None, main_mode: str | None = None, extras: tuple[str, ...] = EXTRAS,
               separator=None, iterations: int = 3, judge: str | None = "padim", bank_clips: int = 12, normals: int = 16,
-              normals_out: list | None = None) -> list[dict]:
+              normals_out: list | None = None, inpaint_steps: int = 3000) -> list[dict]:
     from moviad.datasets.audio_dataset import SpectrogramBinarizer
     from benchmark_common import fit_model, make_model, resolve_device, set_seed
     from run_beats_benchmark import build_config
@@ -1099,6 +1142,18 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     if "normal" in modes or "nne" in modes:
         step = max(1, len(train_dataset) // bank_clips)
         bank = normal_bank([torch.as_tensor(train_dataset[i]) for i in range(0, len(train_dataset), step)][:bank_clips])
+    inpainter = None
+    if "inpaint" in modes:
+        from anomaly_inpainter import load_or_train
+
+        length = int(torch.as_tensor(train_dataset[0]).shape[-1])
+        clips = [torch.as_tensor(train_dataset[i]).float().reshape(-1) for i in range(len(train_dataset))]
+        clips = [F.pad(c, (0, max(0, length - c.shape[0])))[:length] for c in clips]
+        log_magnitudes = torch.stack([torch.log(_stft(c)[0].abs() + 1e-5) for c in clips])
+        log(f"inpainter: {len(clips)} normal training clips")
+        inpainter = load_or_train(log_magnitudes, device, folder_models, {"background": background_name, "snr": float(snr), "seed": int(seed),
+                                  "train_size": len(clips)}, inpaint_steps, retrain, log)
+    resources = FillResources(bank, inpainter) if (bank is not None or inpainter is not None) else None
     # thresholds and normal scores from the normal clips of the test set
     labels, normal_maps, normal_clips = [], {name: [] for name in every}, []
     normal_scores = {name: [] for name in every}
@@ -1121,7 +1176,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     processed = None
     if normals > 0 and normal_clips:
         log(f"normal clips put through the same procedure: {min(normals, len(normal_clips))}")
-        processed = process_normals(detectors, normal_clips[:normals], quantiles, main_q, first_mode, extras, bank, iterations, judges=judges)
+        processed = process_normals(detectors, normal_clips[:normals], quantiles, main_q, first_mode, extras, resources, iterations, judges=judges)
         if normals_out is not None:
             normals_out += [{"combo": f"{background_name}:{snr:g}", "mask": "none", "threshold": "raw", "model": n,
                              "scores": " ".join(f"{v:.6g}" for v in d.normal_scores)} for n, d in every.items()]
@@ -1149,7 +1204,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
         new_rows = process_example(detectors, sample.audio_clip, anomaly, truth, label, quantiles=quantiles, modes=modes, save=save,
                                 main_threshold=None if main_quantile is None else f"q{main_quantile:g}", main_mode=main_mode,
                                 extras=extras, separator=separator, prompt=str(category).replace("_", " "), iterations=iterations,
-                                judges=judges, bank=bank, processed=processed)
+                                judges=judges, bank=resources, processed=processed)
         seconds = (sample.anomaly_end_idx - sample.anomaly_start_idx) / SAMPLE_RATE
         for row in new_rows:
             row.update({"combo": f"{background_name}:{snr:g}", "background": background_name, "clip_snr": float(snr), "anomaly_class": str(category), "anomaly_seconds": float(seconds)})
@@ -1181,7 +1236,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1, help="not 0: with 0 the contamination of EnvMix is not seeded")
     parser.add_argument("--quantiles", nargs="+", type=float, default=[0.9, 0.95, 0.99],
                         help="the map thresholds: these quantiles of the pixels of the normal test clips (every one is evaluated)")
-    parser.add_argument("--modes", nargs="+", choices=FILLS, default=["sample", "normal", "nne"], help="how the masked part is filled (replace, cap, nmf and similar are weaker)")
+    parser.add_argument("--modes", nargs="+", choices=FILLS, default=["sample", "inpaint"], help="how the masked part is filled (normal, nne, replace, cap, nmf and similar are weaker)")
+    parser.add_argument("--inpaint-steps", type=int, default=3000, help="training steps of the inpainter of each background (saved with the models)")
     parser.add_argument("--normals", type=int, default=16, help="normal test clips put through the same procedure, for the comparison with processed normals")
     parser.add_argument("--main-quantile", type=float, default=0.95, help="the threshold of the wav files and of the main table")
     parser.add_argument("--main-mode", choices=FILLS, default="sample", help="the way of filling of the wav files and of the main table")
@@ -1212,7 +1268,7 @@ def main() -> None:
         all_rows += run_combo(base, background, float(snr), args.seed, args.examples_per_combo, args.output_dir, quantiles,
                               None if args.no_save else args.models_dir, args.retrain, tuple(args.modes), args.main_quantile, args.main_mode,
                               tuple(args.extras), separator, args.iterations, None if args.judge == "none" else args.judge, normals=args.normals,
-                              normals_out=normal_records)
+                              normals_out=normal_records, inpaint_steps=args.inpaint_steps)
         if all_rows:  # written after every combo: a crash keeps what is done
             args.output_dir.mkdir(parents=True, exist_ok=True)
             fields = list(dict.fromkeys(k for row in all_rows for k in row))
