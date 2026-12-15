@@ -257,6 +257,35 @@ def ceiling_section(table, stats) -> list[str]:
     return out
 
 
+def counterfactual_section(table, stats, models) -> list[str]:
+    """The counterfactual of PatchCore against the mask-based removals of PatchCore and against random patches."""
+    methods = sorted(m for m in table if m[0] == "patchcore-cf")
+    if not methods:
+        return []
+    others = [m for m in (("patchcore", "q0.95", "sample"), ("patchcore", "q0.95+truefill", "truefill"), ("dinomaly", "q0.95", "sample")) if m in table]
+    others += sorted(m for m in table if m[0] == "random" and m[1].startswith("patchcore-cf"))
+    lines = []
+    for m in methods + others:
+        values = list(table[m].values())
+        cells = [_name(m), f"{stats[m][0]:.2f} [{stats[m][1]:.2f}, {stats[m][2]:.2f}]"]
+        cells += [f"{mean_interval([v[f'recovery_{k}'] for v in values])[0]:.2f}" for k in models]
+        cells += [f"{_median([v['removed'] for v in values]):.1f}", f"{_median([v['outside'] for v in values]):.2f}", f"{100 * _mean([v['area'] for v in values]):.0f}%"]
+        lines.append(cells)
+    out = ["## Counterfactual of PatchCore", "",
+           "The anomalous patches replaced by the normal patches PatchCore compared them with. The recovery of `patchcore` says how faithful "
+           "the counterfactual is to the model; the other models and the measures without a model say whether it is also a good removal.", "",
+           _table(["method", "recovery"] + models + ["removed (dB)", "outside lsd (dB)", "area"], lines), ""]
+    reference = ("patchcore-cf", "q0.95-train", "counterfactual")
+    pairs = [(reference, m) for m in others + [m for m in methods if m != reference] if reference in table]
+    if pairs:
+        rows = []
+        for a, b in pairs:
+            r = paired(table, a, b)
+            rows.append([_name(b), f"{r['difference']:+.2f} [{r['low']:+.2f}, {r['high']:+.2f}]", f"{r['wins']} / {r['losses']}"])
+        out += ["Paired with `patchcore-cf q0.95-train`:", "", _table(["against", "difference", "wins / losses"], rows), ""]
+    return out
+
+
 def subset_section(table, models) -> list[str]:
     """The methods where a removal makes sense: a short anomaly (under 2 s) and the anomaly not quieter than the background (SNR up to 0 dB)."""
     ranked = sorted((m for m in table if m[2] == REFERENCE[2] and m[0] not in ("random", "ceiling")),
@@ -302,6 +331,7 @@ def build_report(path: Path, top: int = 25) -> str:
                    f"difference from {_name(reference)} (wins / losses)"], lines), ""]
     out += equal_area_section(table, stats)
     out += ceiling_section(table, stats)
+    out += counterfactual_section(table, stats, models)
     out += subset_section(table, models)
     controls = [(m, ("random", f"{m[0]}-moved", m[2])) for m in table if m[1] == "q0.95"]
     controls = [(m, c) for m, c in controls if c in table]

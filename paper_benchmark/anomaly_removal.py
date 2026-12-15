@@ -44,14 +44,15 @@ AFTER_FILES = {"patchcore": "2_after_patchcore.wav", "dinomaly": "3_after_dinoma
                "fused+iter": "13_after_both_iterative.wav", "fused+fine": "14_after_both_fine_mask.wav",
                "patchcore+tta": "15_after_patchcore_shift_average.wav", "dinomaly+tta": "16_after_dinomaly_shift_average.wav",
                "patchcore+occlusion": "17_after_patchcore_occlusion.wav", "dinomaly+occlusion": "18_after_dinomaly_occlusion.wav",
-               "audiosep-bg": "19_after_audiosep_background.wav"}
+               "audiosep-bg": "19_after_audiosep_background.wav", "patchcore+cf": "20_after_patchcore_counterfactual.wav",
+               "patchcore+cf-self": "21_after_patchcore_counterfactual_same_clip.wav"}
 #: the methods of the blind listening test
-BLIND_KEYS = ("patchcore", "dinomaly", "fused", "patchcore+iter", "fused+iter", "oracle")
+BLIND_KEYS = ("patchcore", "dinomaly", "fused", "patchcore+iter", "fused+iter", "oracle", "patchcore+cf")
 FILLS = ("cap", "replace", "sample", "nmf", "similar", "normal", "nne", "inpaint")
 #: an error in dB is never reported below this: a clip left untouched has an error of -200 dB that would ruin every average
 DB_FLOOR = -40.0
 #: the optional families of methods of process_example
-EXTRAS = ("adaptive", "fine", "fusion", "iterative", "shift", "occlusion", "random", "grid", "areas", "calibrated", "ceiling")
+EXTRAS = ("adaptive", "fine", "fusion", "iterative", "shift", "occlusion", "random", "grid", "areas", "calibrated", "ceiling", "counterfactual")
 #: the areas (share of the spectrogram) of the equal-area comparison
 AREAS = (0.1, 0.2, 0.3, 0.4, 0.5)
 
@@ -93,6 +94,13 @@ More methods and checks:
 * `padim` is the judge: it scores the cleaned clips and never makes a mask, so its recovery does not favour any method.
 * `report.md`: intervals, paired comparisons, breakdown by SNR, background and length of the anomaly, and the choice of the method on
   one half of the examples checked on the other half. `blind/` and `blind_key.csv`: the blind listening test.
+
+Counterfactual of PatchCore (mask `patchcore-cf`, filling `counterfactual`): every patch that PatchCore finds anomalous (patch score
+above the 95th or 99th percentile of the normal clips) is replaced by the audio of the normal patch it was compared with, its nearest
+neighbour in the memory bank: `-train` takes it from the training clip it comes from (aligned in time, brought to the level of the
+clip), `-self` from the normal patch of the same clip whose features are closest to it. `-x3` repeats the replacement three times,
+`random patchcore-cf-...-moved` makes the same number of replacements on random patches. It is the answer of the model to "what should
+have been there": the recovery of `patchcore` on these clips tells how faithful the counterfactual is to the model.
 
 Filling `inpaint`: a small U-Net trained, for each background, on its normal training clips with random masks; it predicts the
 magnitude of the masked cells from the cells around them (the phase is made consistent by Griffin-Lim). It is meant for what copying
@@ -665,6 +673,10 @@ def _fused_iterative_apply(look, iterations: int, bank=None):
     return lambda w, mode: iterate(w, look, mode, iterations, bank)
 
 
+def _counterfactual_apply(counterfactual, tau: float, source: str, iterations: int = 1, random_patches: bool = False):
+    return lambda w, mode: counterfactual.replace(w, tau, source, iterations, random_patches)
+
+
 def _separator_apply(separator, prompt: str, keep: bool):
     """``keep``: the clip is what the separator extracts (the background, with a generic prompt); otherwise the extracted source (the
     anomaly, with its class as prompt: it uses the label) is subtracted from the clip."""
@@ -713,7 +725,7 @@ def _limits(scorers: dict[str, Detector], normal_quantile: float) -> dict[str, f
 def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: dict[str, np.ndarray], truth_mask: np.ndarray | None,
                    quantiles: tuple[float, ...], main_q: float, main_mode: str, extras: tuple[str, ...], bank, limits: dict[str, float],
                    iterations: int, relative: float, margin_db: float, separator=None, prompt: str = "",
-                   reference: torch.Tensor | None = None) -> list[dict]:
+                   reference: torch.Tensor | None = None, counterfactual=None) -> list[dict]:
     """The methods applied to one clip: ``{"mask", "threshold", "apply", "loc", "key", "fills"}`` each. Without ``truth_mask`` (a normal
     clip put through the same procedure) the methods that need it (the true area, the oracle) are left out."""
     truth = None if truth_mask is None else torch.as_tensor(truth_mask).float()
@@ -797,6 +809,15 @@ def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: 
                 add("fused", f"top{round(100 * area)}", fixed(mask), where(average_map, tau), fills=only_main)
                 if area in (0.2, 0.4):
                     add("random", f"fused-top{round(100 * area)}-moved", fixed(shifted_mask(mask)), fills=only_main)
+    if counterfactual is not None and "counterfactual" in extras and counterfactual.taus:
+        main_cf = 0.95 if 0.95 in counterfactual.taus else min(counterfactual.taus)
+        for q, tau in counterfactual.taus.items():
+            for source in ("train", "self"):
+                key = ("patchcore+cf" if source == "train" else "patchcore+cf-self") if q == main_cf else None
+                add("patchcore-cf", f"q{q:g}-{source}", _counterfactual_apply(counterfactual, tau, source), key=key, fills=("counterfactual",))
+        tau = counterfactual.taus[main_cf]
+        add("patchcore-cf", f"q{main_cf:g}-train-x{iterations}", _counterfactual_apply(counterfactual, tau, "train", iterations), fills=("counterfactual",))
+        add("random", f"patchcore-cf-q{main_cf:g}-moved", _counterfactual_apply(counterfactual, tau, "train", 1, True), fills=("counterfactual",))
     if truth is not None:
         add("oracle", "truth", fixed(maps_to_mask(truth, 0.5)), key="oracle")
         if "ceiling" in extras and reference is not None:
@@ -811,7 +832,7 @@ def build_variants(detectors: dict[str, Detector], mixture: torch.Tensor, maps: 
 
 def process_normals(detectors: dict[str, Detector], clips: list[torch.Tensor], quantiles: tuple[float, ...], main_q: float, main_mode: str,
                     extras: tuple[str, ...], bank, iterations: int = 3, relative: float = 0.5, margin_db: float = 3.0, normal_quantile: float = 0.95,
-                    judges: dict[str, Detector] | None = None) -> dict[tuple, np.ndarray]:
+                    judges: dict[str, Detector] | None = None, counterfactual=None) -> dict[tuple, np.ndarray]:
     """Normal clips put through the same procedure (each with the mask its own map gives, in the main filling): the scores they get,
     ``{(mask, threshold, model): scores}``. A clip that has lost its anomaly is compared with these, not with the raw normal clips: the
     artefacts of the filling are in both."""
@@ -820,9 +841,9 @@ def process_normals(detectors: dict[str, Detector], clips: list[torch.Tensor], q
     found: dict[tuple, list[float]] = {}
     for clip in clips:
         maps = {name: detector.map_and_score(clip)[0] for name, detector in detectors.items()}
-        variants = [v for v in build_variants(detectors, clip, maps, None, quantiles, main_q, main_mode, extras, bank, limits, iterations, relative, margin_db)
-                    if v["fills"] in (None, (main_mode,))]
-        cleaned = [v["apply"](clip, main_mode)[0] for v in variants]
+        variants = [v for v in build_variants(detectors, clip, maps, None, quantiles, main_q, main_mode, extras, bank, limits, iterations, relative, margin_db,
+                                              counterfactual=counterfactual) if v["fills"] in (None, (main_mode,), ("counterfactual",))]
+        cleaned = [v["apply"](clip, (v["fills"] or (main_mode,))[0])[0] for v in variants]
         for name, detector in scorers.items():
             for variant, score in zip(variants, detector.maps_and_scores(cleaned)[1]):
                 found.setdefault((variant["mask"], variant["threshold"], name), []).append(float(score))
@@ -834,7 +855,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
                     save=None, main_threshold: str | None = None, main_mode: str | None = None, extras: tuple[str, ...] = EXTRAS,
                     separator=None, prompt: str = "", iterations: int = 3, relative: float = 0.5, margin_db: float = 3.0,
                     judges: dict[str, Detector] | None = None, bank: torch.Tensor | None = None,
-                    processed: dict[tuple, np.ndarray] | None = None) -> list[dict]:
+                    processed: dict[tuple, np.ndarray] | None = None, counterfactual=None) -> list[dict]:
     """One row per method, mask and way of filling it.
 
     Masks: every detector with a threshold per quantile (``q0.95``...) and with the area of the true mask (``area``, which separates the
@@ -847,7 +868,9 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
     controls: methods compared at the same area), ``calibrated`` (the map as the rank of each pixel among the normal pixels of its band,
     as a hard mask and as a gradual gain, no dilation). ``separator``: AudioSep, subtracting the source of the class of the anomaly
     (uses the label) and keeping what it extracts with the prompt "background noise". ``judges`` score the cleaned clips but make no
-    mask. ``ceiling``: the same masks filled with the true background (``truefill``, the best any filling could do), and the clip replaced
+    mask. ``counterfactual``: the anomalous patches of PatchCore replaced by the normal patches it compared them with (``counterfactual``,
+    see ``anomaly_counterfactual``), from the training clip it remembers (``train``) or from the closest normal patch of the same clip
+    (``self``), once or iterated, and the same number of replacements on random patches (``random``). ``ceiling``: the same masks filled with the true background (``truefill``, the best any filling could do), and the clip replaced
     entirely by it (``ceiling reference``, which must give a recovery of 1: a check of the measure). ``bank``: frames of normal clips for
     the ``normal`` and ``nne`` fillings. ``processed``: the scores of normal clips put through
     the same procedure (see :func:`process_normals`), for ``pctnorm_<model>``.
@@ -869,7 +892,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         reference_scores[name] = detector.map_and_score(reference)[1]
     limits = _limits(scorers, normal_quantile)
     variants = build_variants(detectors, mixture, maps, truth_mask, quantiles, main_q, main_mode, extras, bank, limits, iterations, relative,
-                              margin_db, separator, prompt, reference)
+                              margin_db, separator, prompt, reference, counterfactual)
     mixture_sdr = si_sdr(mixture, reference)
     reference_energy = float(reference.double() @ reference.double())
     reference_magnitude = _stft(reference)[0].abs()
@@ -884,7 +907,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
     scored = {name: detector.maps_and_scores(clips)[1] for name, detector in scorers.items()}
     rows = []
     for position, (variant, mode, cleaned, mask, control) in enumerate(results):
-        if save is not None and variant["key"] and mode in (main_mode, "separate"):
+        if save is not None and variant["key"] and mode in (main_mode, "separate", "counterfactual"):
             save(variant["key"], cleaned)
         row = {"example": label, "mask": variant["mask"], "threshold": variant["threshold"], "mode": mode,
                "mask_fraction": float(mask.mean()) if mask is not None else float("nan"),
@@ -897,7 +920,7 @@ def process_example(detectors: dict[str, Detector], mixture: torch.Tensor, anoma
         for name, detector in scorers.items():
             after = float(scored[name][position])
             after_control = float(scored[name][len(results) + position])
-            others = None if processed is None or mode != main_mode else processed.get((variant["mask"], variant["threshold"], name))
+            others = None if processed is None or mode not in (main_mode, "counterfactual") else processed.get((variant["mask"], variant["threshold"], name))
             row.update({f"score_{name}_mixture": mixture_scores[name], f"score_{name}_cleaned": after,
                         f"score_{name}_background": reference_scores[name],
                         f"pct_{name}_mixture": percentile_of(mixture_scores[name], detector.normal_scores),
@@ -955,6 +978,7 @@ def save_wav(path: Path, waveform: torch.Tensor, scale: float) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- saved models
+DEFAULT_PATCHCORE = "patchcore_beats_std_1pct"
 PADIM_STATE = ("random_dimensions", "gauss_mean", "gauss_cov", "score_mean", "score_std", "fit_grid")
 
 
@@ -976,15 +1000,18 @@ def checkpoint_meta(name: str, cfg: dict, background: str, snr: float, seed: int
             "config": {k: cfg.get(k) for k in keys}}
 
 
-def save_checkpoint(name: str, model, folder: Path, meta: dict) -> None:
+def save_checkpoint(name: str, model, folder: Path, meta: dict, stem: str | None = None) -> None:
+    """``stem``: the file name (default: the model), so that two variants of one model do not overwrite each other."""
+    stem = stem or name
     folder.mkdir(parents=True, exist_ok=True)
-    torch.save(trained_state(name, model), folder / f"{name}.pt")
-    (folder / f"{name}.json").write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+    torch.save(trained_state(name, model), folder / f"{stem}.pt")
+    (folder / f"{stem}.json").write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def load_checkpoint(name: str, model, folder: Path, meta: dict) -> bool:
+def load_checkpoint(name: str, model, folder: Path, meta: dict, stem: str | None = None) -> bool:
     """Load a saved model into ``model`` if it was trained with the same settings on the same data; False (nothing loaded) otherwise."""
-    weights, description = folder / f"{name}.pt", folder / f"{name}.json"
+    stem = stem or name
+    weights, description = folder / f"{stem}.pt", folder / f"{stem}.json"
     if not (weights.exists() and description.exists()):
         return False
     if json.loads(description.read_text(encoding="utf-8")) != json.loads(json.dumps(meta)):
@@ -1090,13 +1117,13 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
               models_dir: Path | None = None, retrain: bool = False, modes: tuple[str, ...] = ("sample", "replace", "cap", "nmf"),
               main_quantile: float | None = None, main_mode: str | None = None, extras: tuple[str, ...] = EXTRAS,
               separator=None, iterations: int = 3, judge: str | None = "padim", bank_clips: int = 12, normals: int = 16,
-              normals_out: list | None = None, inpaint_steps: int = 3000) -> list[dict]:
+              normals_out: list | None = None, inpaint_steps: int = 3000, patchcore_variant: str = DEFAULT_PATCHCORE) -> list[dict]:
     from moviad.datasets.audio_dataset import SpectrogramBinarizer
     from benchmark_common import fit_model, make_model, resolve_device, set_seed
     from run_beats_benchmark import build_config
     from run_envmix import build_loaders
 
-    configs = {"patchcore": build_config(base, "envmix", "patchcore_beats_std_1pct", str(output), [seed], [seed]),
+    configs = {"patchcore": build_config(base, "envmix", patchcore_variant, str(output), [seed], [seed]),
                "dinomaly": build_config(base, "envmix", "dinomaly_beats", str(output), [seed], [seed])}
     if judge:
         configs[judge] = build_config(base, "envmix", f"{judge}_beats", str(output), [seed], [seed])
@@ -1122,17 +1149,20 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     input_size = tuple(int(d) for d in test_dataset.img_shape[1:])
     detectors = {}
     folder_models = None if models_dir is None else models_dir / f"{background_name}_snr{snr:g}_seed{seed}"
+    stems = {name: name for name in configs}
+    if patchcore_variant != DEFAULT_PATCHCORE:  # another file: the saved 1% model is kept
+        stems["patchcore"] = f"patchcore-{patchcore_variant}"
     for name, cfg in configs.items():
         log(f"{name}: building the model")
         model = make_model(name, cfg, device, input_size, class_name=background_name)
         meta = checkpoint_meta(name, cfg, background_name, snr, seed, len(train_dataset))
-        if folder_models is not None and not retrain and load_checkpoint(name, model, folder_models, meta):
+        if folder_models is not None and not retrain and load_checkpoint(name, model, folder_models, meta, stems[name]):
             print(f"{name}: model loaded from {folder_models}", flush=True)
         else:
             log(f"{name}: training")
             fit_model(name, model, train_loader, test_loader, cfg, device, False)
             if folder_models is not None:
-                save_checkpoint(name, model, folder_models, meta)
+                save_checkpoint(name, model, folder_models, meta, stems[name])
                 print(f"{name}: model saved in {folder_models}", flush=True)
         model.eval()
         detectors[name] = Detector(name, model.to(device), device)
@@ -1142,13 +1172,16 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
     if "normal" in modes or "nne" in modes:
         step = max(1, len(train_dataset) // bank_clips)
         bank = normal_bank([torch.as_tensor(train_dataset[i]) for i in range(0, len(train_dataset), step)][:bank_clips])
+    def training_clips() -> list[torch.Tensor]:
+        length = int(torch.as_tensor(train_dataset[0]).shape[-1])
+        clips = [torch.as_tensor(train_dataset[i]).float().reshape(-1) for i in range(len(train_dataset))]
+        return [F.pad(c, (0, max(0, length - c.shape[0])))[:length] for c in clips]
+
     inpainter = None
     if "inpaint" in modes:
         from anomaly_inpainter import load_or_train
 
-        length = int(torch.as_tensor(train_dataset[0]).shape[-1])
-        clips = [torch.as_tensor(train_dataset[i]).float().reshape(-1) for i in range(len(train_dataset))]
-        clips = [F.pad(c, (0, max(0, length - c.shape[0])))[:length] for c in clips]
+        clips = training_clips()
         log_magnitudes = torch.stack([torch.log(_stft(c)[0].abs() + 1e-5) for c in clips])
         log(f"inpainter: {len(clips)} normal training clips")
         inpainter = load_or_train(log_magnitudes, device, folder_models, {"background": background_name, "snr": float(snr), "seed": int(seed),
@@ -1173,10 +1206,22 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
         detector.calibration = extra.band_quantile_table(normal_maps[name])
     main_q = quantiles[0] if main_quantile is None else main_quantile
     first_mode = main_mode or modes[0]
+    counterfactual = None
+    if "counterfactual" in extras and "patchcore" in detectors and hasattr(detectors["patchcore"].model, "memory_bank"):
+        from anomaly_counterfactual import PatchCoreCounterfactual, load_or_build_provenance
+
+        clips = torch.stack(training_clips())
+        model = detectors["patchcore"].model
+        provenance = load_or_build_provenance(model, clips, folder_models, {"background": background_name, "snr": float(snr), "seed": int(seed),
+                                              "train_size": int(clips.shape[0]), "variant": patchcore_variant}, stems["patchcore"], log)
+        counterfactual = PatchCoreCounterfactual(model, clips, provenance)
+        taus = counterfactual.fit_thresholds(normal_clips, (0.95, 0.99))
+        log("counterfactual: patch thresholds " + ", ".join(f"q{q:g} = {t:.3f}" for q, t in taus.items()))
     processed = None
     if normals > 0 and normal_clips:
         log(f"normal clips put through the same procedure: {min(normals, len(normal_clips))}")
-        processed = process_normals(detectors, normal_clips[:normals], quantiles, main_q, first_mode, extras, resources, iterations, judges=judges)
+        processed = process_normals(detectors, normal_clips[:normals], quantiles, main_q, first_mode, extras, resources, iterations, judges=judges,
+                                    counterfactual=counterfactual)
         if normals_out is not None:
             normals_out += [{"combo": f"{background_name}:{snr:g}", "mask": "none", "threshold": "raw", "model": n,
                              "scores": " ".join(f"{v:.6g}" for v in d.normal_scores)} for n, d in every.items()]
@@ -1204,7 +1249,7 @@ def run_combo(base: dict, background_name: str, snr: float, seed: int, examples:
         new_rows = process_example(detectors, sample.audio_clip, anomaly, truth, label, quantiles=quantiles, modes=modes, save=save,
                                 main_threshold=None if main_quantile is None else f"q{main_quantile:g}", main_mode=main_mode,
                                 extras=extras, separator=separator, prompt=str(category).replace("_", " "), iterations=iterations,
-                                judges=judges, bank=resources, processed=processed)
+                                judges=judges, bank=resources, processed=processed, counterfactual=counterfactual)
         seconds = (sample.anomaly_end_idx - sample.anomaly_start_idx) / SAMPLE_RATE
         for row in new_rows:
             row.update({"combo": f"{background_name}:{snr:g}", "background": background_name, "clip_snr": float(snr), "anomaly_class": str(category), "anomaly_seconds": float(seconds)})
@@ -1237,6 +1282,8 @@ def main() -> None:
     parser.add_argument("--quantiles", nargs="+", type=float, default=[0.9, 0.95, 0.99],
                         help="the map thresholds: these quantiles of the pixels of the normal test clips (every one is evaluated)")
     parser.add_argument("--modes", nargs="+", choices=FILLS, default=["sample", "inpaint"], help="how the masked part is filled (normal, nne, replace, cap, nmf and similar are weaker)")
+    parser.add_argument("--patchcore-variant", choices=("patchcore_beats_std_1pct", "patchcore_beats_std"), default=DEFAULT_PATCHCORE,
+                        help="patchcore_beats_std: memory of 30000 patches (saved apart from the 1%% one)")
     parser.add_argument("--inpaint-steps", type=int, default=3000, help="training steps of the inpainter of each background (saved with the models)")
     parser.add_argument("--normals", type=int, default=16, help="normal test clips put through the same procedure, for the comparison with processed normals")
     parser.add_argument("--main-quantile", type=float, default=0.95, help="the threshold of the wav files and of the main table")
@@ -1268,7 +1315,7 @@ def main() -> None:
         all_rows += run_combo(base, background, float(snr), args.seed, args.examples_per_combo, args.output_dir, quantiles,
                               None if args.no_save else args.models_dir, args.retrain, tuple(args.modes), args.main_quantile, args.main_mode,
                               tuple(args.extras), separator, args.iterations, None if args.judge == "none" else args.judge, normals=args.normals,
-                              normals_out=normal_records, inpaint_steps=args.inpaint_steps)
+                              normals_out=normal_records, inpaint_steps=args.inpaint_steps, patchcore_variant=args.patchcore_variant)
         if all_rows:  # written after every combo: a crash keeps what is done
             args.output_dir.mkdir(parents=True, exist_ok=True)
             fields = list(dict.fromkeys(k for row in all_rows for k in row))

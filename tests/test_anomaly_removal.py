@@ -447,7 +447,7 @@ def test_the_whole_run_of_a_combo_with_a_judge_writes_everything(tmp_path, monke
     assert (folder / "13_after_both_iterative.wav").exists() and (folder / "figure.png").exists()
     with (tmp_path / "blind_key.csv").open() as handle:
         key = list(csv.DictReader(handle))
-    assert len(key) == 12 and {k["method"] for k in key} == set(ar.BLIND_KEYS)
+    assert len(key) == 12 and {k["method"] for k in key} == set(ar.BLIND_KEYS) - {"patchcore+cf"}  # the toy model is not a PatchCore: no counterfactual
     assert (tmp_path / "blind" / "siren_snr0_dog_2" / "F.wav").exists() and (tmp_path / "blind" / "scores.csv").exists()
 
     import anomaly_removal_report as report
@@ -721,3 +721,105 @@ def test_the_inpaint_filling_runs_in_the_experiment():
                               modes=("sample", "inpaint"), extras=("ceiling",), bank=ar.FillResources(inpainter=inpainter))
     assert {r["mode"] for r in rows} == {"sample", "inpaint", "truefill"}
     assert all(np.isfinite(r["anomaly_removed_db"]) for r in rows)
+
+
+# ---------------------------------------------------------------------------------------------- counterfactual of PatchCore
+class _FbankPatches:
+    """A stand-in for BEATs: the mean log filterbank of every 16 x 16 patch, as a (B, 4, frames // 16, 8) feature map."""
+
+    quantized = False
+
+    def __init__(self):
+        self.device = torch.device("cpu")
+        self.fbank = BEATsFbank()
+
+    def to(self, device):
+        return self
+
+    def __call__(self, batch):
+        spec = self.fbank(batch)  # (B, 1, frames, 128)
+        frames = spec.shape[2] // 16 * 16
+        pooled = torch.nn.functional.avg_pool2d(spec[:, :, :frames], 16)  # (B, 1, frames // 16, 8)
+        return [pooled.expand(-1, 4, -1, -1).contiguous()]
+
+
+def _audio_patchcore():
+    from moviad.models.audio.patchcore.patchcore import PatchCore
+
+    frames = BEATsFeatureExtractor.fbank_shape(SR * 4)[0]
+    model = PatchCore(device=torch.device("cpu"), input_size=(frames, 128), feature_extractor=_FbankPatches(), memory_bank_size=400,
+                      num_neighbors=3, blur=False, band_banks=True, score_standardization="band", holdout_fraction=0.25)
+    model.feature_pooler = torch.nn.Identity()
+    clips = torch.stack([make_clip(seed=60 + i)[1] for i in range(16)])
+    model.fit(torch.utils.data.DataLoader(clips, batch_size=4))
+    model.eval()
+    return model, clips
+
+
+def test_the_counterfactual_finds_where_every_memory_entry_comes_from_and_replaces_the_anomalous_patches(tmp_path):
+    import anomaly_counterfactual as cf
+
+    model, clips = _audio_patchcore()
+    provenance, distance = cf.build_provenance(model, clips)
+    assert float(distance.max()) < 1e-3 and provenance.shape == (model.memory_bank.shape[0], 3)
+    clip, h, w = provenance[0].tolist()
+    _, _, embedding = cf.patch_scores(model, clips[clip][None])
+    assert torch.allclose(embedding[0, :, h, w], model.memory_bank[0], atol=1e-4)  # the entry is that patch
+    saved = cf.load_or_build_provenance(model, clips, tmp_path, {"background": "noise"}, log=None)
+    assert torch.equal(cf.load_or_build_provenance(model, clips, tmp_path, {"background": "noise"}, log=None), saved)
+
+    counterfactual = cf.PatchCoreCounterfactual(model, clips, provenance)
+    taus = counterfactual.fit_thresholds([make_clip(seed=90 + i)[1] for i in range(6)], (0.95, 0.99))
+    assert taus[0.95] <= taus[0.99]
+    mixture, background, tone = make_clip()
+    before = cf.patch_scores(model, mixture[None])[0]
+    results = {}
+    for source in ("train", "self"):
+        cleaned, mask = counterfactual.replace(mixture, taus[0.95], source)
+        results[source] = ar.removal_metrics(cleaned, mixture, tone)["anomaly_removed_db"]
+        assert cleaned.shape == mixture.shape and torch.isfinite(cleaned).all() and 0 < float(mask.mean()) < 1
+        after = cf.patch_scores(model, cleaned[None])[0]
+        assert float(after.max()) < float(before.max())  # what PatchCore found anomalous is gone
+    assert results["train"] > 6 and results["self"] > 6
+    moved, _ = counterfactual.replace(mixture, taus[0.95], "train", random_patches=True)
+    assert ar.removal_metrics(moved, mixture, tone)["anomaly_removed_db"] < min(results.values())
+    untouched, mask = counterfactual.replace(mixture, float("inf"), "train")
+    assert torch.equal(untouched, mixture.float()) and float(mask.sum()) == 0
+
+
+def test_the_counterfactual_rows_of_the_experiment():
+    import anomaly_counterfactual as cf
+
+    model, clips = _audio_patchcore()
+    counterfactual = cf.PatchCoreCounterfactual(model, clips, cf.build_provenance(model, clips)[0])
+    normals = [make_clip(seed=90 + i)[1] for i in range(6)]
+    counterfactual.fit_thresholds(normals, (0.95,))
+    detector = ar.Detector("patchcore", model, torch.device("cpu"))
+    maps, scores = detector.maps_and_scores(normals)
+    detector.thresholds = {0.95: float(np.quantile(maps, 0.95))}
+    detector.normal_scores = scores
+    mixture, _, tone = make_clip()
+    frames = BEATsFeatureExtractor.fbank_shape(mixture.shape[0])[0]
+    saved = {}
+    processed = ar.process_normals({"patchcore": detector}, normals[:2], (0.95,), 0.95, "sample", ("counterfactual",), None, iterations=2,
+                                   counterfactual=counterfactual)
+    assert ("patchcore-cf", "q0.95-train", "patchcore") in processed
+    rows = ar.process_example({"patchcore": detector}, mixture, tone, tone_mask(frames, low=30, high=90).numpy(), "demo", quantiles=(0.95,),
+                              modes=("sample",), extras=("counterfactual",), iterations=2, counterfactual=counterfactual, processed=processed,
+                              save=lambda k, w: saved.update({k: w}))
+    names = {(r["mask"], r["threshold"], r["mode"]) for r in rows}
+    assert {("patchcore-cf", "q0.95-train", "counterfactual"), ("patchcore-cf", "q0.95-self", "counterfactual"),
+            ("patchcore-cf", "q0.95-train-x2", "counterfactual"), ("random", "patchcore-cf-q0.95-moved", "counterfactual")} <= names
+    assert {"patchcore+cf", "patchcore+cf-self"} <= set(saved)
+    cf_row = [r for r in rows if r["threshold"] == "q0.95-train"][0]
+    assert cf_row["anomaly_removed_db"] > 6 and np.isfinite(cf_row["pctnorm_patchcore"])
+
+
+def test_two_variants_of_one_model_are_saved_apart(tmp_path):
+    trained = _patchcore()
+    trained.fit(torch.utils.data.DataLoader(torch.randn(40, 32) * 0.1, batch_size=4))
+    meta = ar.checkpoint_meta("patchcore", {"memory_bank_size": 64}, "siren", 0.0, 1, 40)
+    ar.save_checkpoint("patchcore", trained, tmp_path, meta, "patchcore-patchcore_beats_std")
+    assert (tmp_path / "patchcore-patchcore_beats_std.pt").exists() and not (tmp_path / "patchcore.pt").exists()
+    assert ar.load_checkpoint("patchcore", _patchcore(), tmp_path, meta, "patchcore-patchcore_beats_std")
+    assert not ar.load_checkpoint("patchcore", _patchcore(), tmp_path, meta)
