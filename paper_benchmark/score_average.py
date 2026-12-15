@@ -91,7 +91,11 @@ def main() -> None:
                 per_machine.setdefault((key, machine), []).append(m)
 
     def label(key):
-        return {"a": f"solo {args.model_a}", "b": f"solo {args.model_b}"}.get(key, f"media, peso {key:g} a {args.model_a}")
+        if key == "a":
+            return f"solo {args.model_a}"
+        if key == "b":
+            return f"solo {args.model_b}"
+        return f"media, peso {key:g} a {args.model_a}"
 
     print("\n| Combinazione | seed | AUC source | AUC target | pAUC | Punteggio ufficiale |\n|---|---|---|---|---|---|")
     for key, values in rows.items():

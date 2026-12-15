@@ -33,3 +33,16 @@ def test_averaging_a_source_expert_and_a_target_expert_beats_both_on_the_officia
     alone = [sa.metrics(evaluate(scores, GT_ROOT)) for scores in (a, b)]
     assert fused["official"] > max(m["official"] for m in alone)
     assert sa.cell([1.0, 3.0]) == "2.0 ± 1.4" and sa.cell([]) == "n/d"
+
+
+@pytest.mark.skipif(not (GT_ROOT / "ground_truth_data").is_dir(), reason="the evaluator's ground truth is not here")
+def test_the_report_runs_end_to_end(monkeypatch, capsys):
+    fake = {}
+    for machine in eval_machines(GT_ROOT):
+        labels, _ = read_ground_truth(machine, GT_ROOT)
+        fake[machine] = {f: float(labels[f]) + 0.01 * i for i, f in enumerate(sorted(labels))}
+    monkeypatch.setattr(sa, "read_run", lambda spec, seed, machines: fake)
+    monkeypatch.setattr(sys, "argv", ["score_average.py", "a:patchcore", "b:patchcore", "--seeds", "0", "1", "--weights", "0.25", "0.5", "--machines"])
+    sa.main()
+    out = capsys.readouterr().out
+    assert "media, peso 0.25 a a:patchcore" in out and "solo b:patchcore" in out
