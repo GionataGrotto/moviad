@@ -365,6 +365,17 @@ def make_feature_extractor(config: dict[str, Any], device: torch.device, frozen:
 
             load_adapter(extractor, expand_path(config["beats_adapter"]))
             print(f"BEATs adapter loaded: {config['beats_adapter']}", flush=True)
+        if config.get("fuse_cnn14_layers"):
+            # BEATs and Cnn14 together: the Cnn14 maps are pooled onto the BEATs grid and their channels appended
+            from moviad.utilities.audio.audio_feature_extractor import AudioFeatureExtractor
+            from moviad.utilities.audio.fused_feature_extractor import FusedFeatureExtractor
+
+            cnn14 = AudioFeatureExtractor(
+                "Cnn14", list(config["fuse_cnn14_layers"]), device, frozen=frozen,
+                pre_trained=config.get("pretrained", True) if pretrained is None else pretrained,
+                checkpoint_path=config.get("clap_checkpoint"),
+            )
+            extractor = FusedFeatureExtractor(extractor, cnn14, BEATsFeatureExtractor.sample_rate, AudioFeatureExtractor.sample_rate_for("Cnn14"))
         return extractor
     from moviad.utilities.audio.audio_feature_extractor import AudioFeatureExtractor
 
@@ -522,6 +533,7 @@ def make_model(
             domain_transfer=config.get("patchcore_domain_transfer", "meanstd"),
             transfer_shrinkage=float(config.get("patchcore_transfer_shrinkage", 0.5)),
             domain_calibration=bool(config.get("patchcore_domain_calibration", False)),
+            block_balance=bool(config.get("patchcore_block_balance", False)),
         ).to(device)
 
     if method == "knn_ft":

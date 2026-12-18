@@ -57,6 +57,7 @@ class PatchCore(AudioVADModel):
         domain_transfer: str = "meanstd",
         transfer_shrinkage: float = 0.5,
         domain_calibration: bool = False,
+        block_balance: bool = False,
     ) -> None:
         """
         Args:
@@ -117,6 +118,9 @@ class PatchCore(AudioVADModel):
         if domain_calibration and not (band_banks and score_standardization == "band" and target_bank_fraction > 0):
             raise ValueError("domain_calibration needs band_banks, score_standardization='band' and target_bank_fraction > 0")
         self.domain_calibration = domain_calibration
+        # features of two backbones concatenated (FusedFeatureExtractor): every block is scaled to the same total variance
+        self.block_balance = block_balance
+        self.register_buffer("block_scale", Tensor())
         # per band: how many bank rows are source patches (the target patches follow them); statistics of the target scores
         self.register_buffer("band_source_sizes", torch.zeros(0, dtype=torch.long))
         self.register_buffer("target_score_mean", Tensor())
@@ -164,6 +168,8 @@ class PatchCore(AudioVADModel):
 
         if self.standardize_features:
             self.fit_standardizer(train_dataloader)
+        if self.block_balance:
+            self.fit_block_scale(train_dataloader)
 
         standardize_scores = self.score_standardization == "band"
         period = holdout_period(self.holdout_fraction) if standardize_scores else None
@@ -323,6 +329,33 @@ class PatchCore(AudioVADModel):
         self.feature_mean = mean.float().to(self.device)
         self.feature_std = std.float().to(self.device)
 
+    @torch.no_grad()
+    def fit_block_scale(self, train_dataloader, max_batches: int = 16) -> None:
+        """One factor per channel block (``feature_extractor.block_sizes``) so that every block has total variance 1.
+
+        The squared distance between two patches is then the sum of the squared distances of the blocks, each relative to
+        the spread of its own backbone: no backbone dominates because it has more channels or larger activations.
+        """
+        self.block_scale = Tensor()  # extract unscaled features
+        total, square_total, count = 0.0, 0.0, 0
+        for batch in islice(train_dataloader, max_batches):
+            features = self.embed(self.batch_input(batch)).double()
+            total = total + features.sum(dim=(0, 2, 3))
+            square_total = square_total + (features * features).sum(dim=(0, 2, 3))
+            count += features.shape[0] * features.shape[2] * features.shape[3]
+        if count == 0:
+            raise RuntimeError("Cannot balance the feature blocks of an empty dataset")
+        variance = (square_total / count - (total / count) ** 2).clamp_min(0)
+        sizes = list(getattr(self.feature_extractor, "block_sizes", []) or [variance.numel()])
+        if sum(sizes) != variance.numel():
+            raise RuntimeError(f"block sizes {sizes} do not add up to the {variance.numel()} feature channels")
+        scale, start = [], 0
+        for size in sizes:
+            block_variance = float(variance[start:start + size].sum())
+            scale.append(torch.full((size,), 1.0 / max(block_variance, 1e-12) ** 0.5, dtype=torch.float64))
+            start += size
+        self.block_scale = torch.cat(scale).float().to(self.device)
+
     def train_epoch(self, epoch, train_dataloader, training_args: TrainingArgs):
         self.fit(train_dataloader, force_cpu=getattr(training_args, "force_cpu", False))
         return 0.0
@@ -341,6 +374,8 @@ class PatchCore(AudioVADModel):
         fused = fuse_feature_maps(features)
         if self.standardize_features and self.feature_mean.numel():
             fused = (fused - self.feature_mean.view(1, -1, 1, 1)) / self.feature_std.view(1, -1, 1, 1)
+        if self.block_scale.numel():
+            fused = fused * self.block_scale.view(1, -1, 1, 1)
         return fused
 
     def forward(self, input_tensor: Tensor) -> Tensor | tuple[Tensor, Tensor, Tensor]:
@@ -522,9 +557,10 @@ class PatchCore(AudioVADModel):
 
     # ---------------------------------------------------------- persistence
     _SIZED_BUFFERS = ("memory_bank", "feature_mean", "feature_std", "band_bank_sizes", "score_mean", "score_std",
-                      "band_source_sizes", "target_score_mean", "target_score_std")
+                      "band_source_sizes", "target_score_mean", "target_score_std", "block_scale")
     #: buffers that older checkpoints do not have
-    _OPTIONAL_BUFFERS = ("band_bank_sizes", "score_mean", "score_std", "band_source_sizes", "target_score_mean", "target_score_std")
+    _OPTIONAL_BUFFERS = ("band_bank_sizes", "score_mean", "score_std", "band_source_sizes", "target_score_mean", "target_score_std",
+                         "block_scale")
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         # The buffers are registered empty; a fitted checkpoint has other shapes.
@@ -553,6 +589,7 @@ class PatchCore(AudioVADModel):
         self.score_mean, self.score_std = Tensor(), Tensor()
         self.band_source_sizes = torch.zeros(0, dtype=torch.long)
         self.target_score_mean, self.target_score_std = Tensor(), Tensor()
+        self.block_scale = Tensor()
 
     def get_model_size_and_macs(self):
         from moviad.utilities.get_sizes import (

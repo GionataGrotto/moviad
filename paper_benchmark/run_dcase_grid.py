@@ -368,6 +368,12 @@ _define("stfpm_beats_ls_both", "STFPM on BEATs 8,10,12 + LS, AdamW lr 1e-5, + 10
         {**BEATS_LATE, "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "batch_size": 1, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
 _define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5, + 10 target clips, batch 1",
         {"backbone": "BEATs", "layers": [12], "stfpm_optimizer": "adamw", "stfpm_lr": 1e-5, "batch_size": 1, "dcase2026": {**_BOTH, **_LS}}, {"stfpm"})
+# BEATs and Cnn14 features together in one PatchCore (the best recipe): the Cnn14 maps are pooled onto the BEATs grid, the
+# channels concatenated and each backbone scaled to the same total variance, so the patch distance is the sum of the two
+# distances, each relative to the spread of its own backbone
+_define("fuse_q10_beats_cnn14", "PatchCore LS + banks + std + 10% target quota on BEATs 8,10,12 and Cnn14 conv_block2-4 features together",
+        _patchcore(patchcore_target_fraction=0.10, fuse_cnn14_layers=["conv_block2", "conv_block3", "conv_block4"], patchcore_block_balance=True,
+                   dcase=_LS), {"patchcore"})
 # STFPM with Cnn14 (the backbone it always completed with; stfpm_ls was its best on dev) + LS + the 10 target clips:
 # the fallback row of the final table when the BEATs runs do not complete
 _define("stfpm_ls_both", "STFPM (Cnn14 conv_block2-4) on LS, + 10 target clips, tested on both domains",
