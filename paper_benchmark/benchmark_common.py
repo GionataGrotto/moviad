@@ -534,6 +534,7 @@ def make_model(
             transfer_shrinkage=float(config.get("patchcore_transfer_shrinkage", 0.5)),
             domain_calibration=bool(config.get("patchcore_domain_calibration", False)),
             block_balance=bool(config.get("patchcore_block_balance", False)),
+            block_weights=config.get("patchcore_block_weights"),
         ).to(device)
 
     if method == "knn_ft":
@@ -637,6 +638,7 @@ def make_model(
 
         return BEATsDinomaly(
             make_feature_extractor(config, device, frozen=True), device, distance=config.get("dinomaly_distance", "cosine"),
+            dropout=float(config.get("dinomaly_dropout", 0.2)),
         ).to(device)
 
     if method == "dinomaly":

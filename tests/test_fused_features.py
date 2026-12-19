@@ -77,3 +77,18 @@ def test_without_block_balance_nothing_changes():
     model = _patchcore(_Grid([4], 2560, [8]))
     model.fit(torch.utils.data.DataLoader(torch.randn(8, 16000), batch_size=4))
     assert model.block_scale.numel() == 0
+
+
+def test_block_weights_scale_each_backbone_share_of_the_distance():
+    torch.manual_seed(0)
+    fused = FusedFeatureExtractor(_Grid([6], 2560, [8], scale=100.0), _Grid([2], 2560, [8], scale=0.01), 16000, 16000)
+    clips = torch.utils.data.DataLoader(torch.randn(24, 16000 * 2) * torch.rand(24, 1), batch_size=4)
+    model = _patchcore(fused, block_balance=True, band_banks=True, block_weights=[0.75, 0.25])
+    model.fit(clips)
+    variance = torch.cat([model.embed(batch) for batch in clips]).double().var(dim=(0, 2, 3), unbiased=False)
+    first, second = float(variance[:6].sum()), float(variance[6:].sum())
+    assert abs(first / second - 3.0) < 1e-2 and abs(first + second - 2.0) < 1e-2  # 75 / 25, total as with equal weights
+    import pytest
+
+    with pytest.raises(ValueError):
+        _patchcore(fused, block_balance=True, block_weights=[-1.0, 2.0])

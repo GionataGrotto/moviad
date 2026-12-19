@@ -93,3 +93,18 @@ def test_checkpointing_the_decoder_gives_the_same_gradients():
         global_cosine_hm_percent(encoder, decoder, p=0.0, factor=0.1).backward()
         grads.append(torch.cat([p.grad.flatten() for p in model.trainable.parameters() if p.grad is not None]))
     assert torch.allclose(grads[0], grads[1], atol=1e-5)
+
+
+def test_the_bottleneck_dropout_is_configurable():
+    for p in (0.0, 0.35):
+        model = make_model(dropout=p)
+        drops = [m for m in model.bottleneck.modules() if isinstance(m, nn.Dropout)]
+        assert drops and all(abs(d.p - p) < 1e-12 for d in drops) and model.dropout == p
+    assert all(d.p == 0.2 for d in make_model().bottleneck.modules() if isinstance(d, nn.Dropout))  # the default is the paper's
+    with pytest.raises(ValueError):
+        make_model(dropout=1.0)
+    model = make_model(dropout=0.0)
+    model.train()  # without dropout the training forward pass is deterministic
+    clips = normal_clips(2)
+    first, second = model(clips)[1], model(clips)[1]
+    assert all(torch.equal(a, b) for a, b in zip(first, second))

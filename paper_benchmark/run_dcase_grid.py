@@ -350,6 +350,13 @@ _define("dino_beats_ls_mask_tw", "Dinomaly on masked-patch BEATs + LS, balanced 
         {**_dino, "beats_adapter": "adapters/ssl_mask_ls.pt", "train_target_weight": "balance", "target_augment_copies": 10,
          "dcase2026": {**_BOTH, **_LS, **_dino_mean}}, {"dinomaly"})
 PRESETS["dinomaly_beats"] = [name for name in EXPERIMENTS if name.startswith("dino_beats_")]
+# the dropout of the noisy bottleneck of Dinomaly (0.2 in the paper and in every run so far), on the best Dinomaly recipe
+# (masked-patch BEATs + LS, balanced target clips, score = mean of the map): its best value changes a lot between datasets
+for _drop in (0, 10, 20, 30, 40, 50):
+    _define(f"dino_drop{_drop:02d}", f"Dinomaly as dino_beats_ls_mask_tw, bottleneck dropout {_drop / 100:g}",
+            {**EXPERIMENTS["dino_beats_ls_mask_tw"][1], "dinomaly_dropout": _drop / 100}, {"dinomaly"})
+PRESETS["dinomaly_dropout"] = [f"dino_drop{d:02d}" for d in (0, 10, 20, 30, 40, 50)]
+PRESETS["fuse_weights"] = ["fuse_q10_beats_cnn14_w10", "fuse_q10_beats_cnn14_w25"]
 
 # Final runs (run_dcase_final.py): the best PatchCore without one of its pieces, and STFPM on BEATs with the 10 target clips
 _define("abl_q10_no_ls", "PatchCore banks + std + 10% target quota on the near channel (no LS)",
@@ -374,6 +381,11 @@ _define("stfpm_beats_b12_ls_both", "STFPM on BEATs block 12 + LS, AdamW lr 1e-5,
 _define("fuse_q10_beats_cnn14", "PatchCore LS + banks + std + 10% target quota on BEATs 8,10,12 and Cnn14 conv_block2-4 features together",
         _patchcore(patchcore_target_fraction=0.10, fuse_cnn14_layers=["conv_block2", "conv_block3", "conv_block4"], patchcore_block_balance=True,
                    dcase=_LS), {"patchcore"})
+# the same with Cnn14 weighing less in the patch distance (weights of BEATs, Cnn14 after the balance)
+for _cnn_share in (10, 25):
+    _define(f"fuse_q10_beats_cnn14_w{_cnn_share}", f"PatchCore on BEATs + Cnn14 features, Cnn14 weighing {_cnn_share}% of the patch distance",
+            _patchcore(patchcore_target_fraction=0.10, fuse_cnn14_layers=["conv_block2", "conv_block3", "conv_block4"], patchcore_block_balance=True,
+                       patchcore_block_weights=[1 - _cnn_share / 100, _cnn_share / 100], dcase=_LS), {"patchcore"})
 # STFPM with Cnn14 (the backbone it always completed with; stfpm_ls was its best on dev) + LS + the 10 target clips:
 # the fallback row of the final table when the BEATs runs do not complete
 _define("stfpm_ls_both", "STFPM (Cnn14 conv_block2-4) on LS, + 10 target clips, tested on both domains",

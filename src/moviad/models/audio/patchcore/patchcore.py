@@ -58,6 +58,7 @@ class PatchCore(AudioVADModel):
         transfer_shrinkage: float = 0.5,
         domain_calibration: bool = False,
         block_balance: bool = False,
+        block_weights: list[float] | None = None,
     ) -> None:
         """
         Args:
@@ -120,6 +121,10 @@ class PatchCore(AudioVADModel):
         self.domain_calibration = domain_calibration
         # features of two backbones concatenated (FusedFeatureExtractor): every block is scaled to the same total variance
         self.block_balance = block_balance
+        # weight of every block in the squared patch distance after the balance (default: all equal); e.g. [0.75, 0.25]
+        if block_weights is not None and (not block_weights or any(w < 0 for w in block_weights) or sum(block_weights) <= 0):
+            raise ValueError(f"block_weights must be non-negative with a positive sum, got {block_weights}")
+        self.block_weights = None if block_weights is None else [float(w) for w in block_weights]
         self.register_buffer("block_scale", Tensor())
         # per band: how many bank rows are source patches (the target patches follow them); statistics of the target scores
         self.register_buffer("band_source_sizes", torch.zeros(0, dtype=torch.long))
@@ -349,10 +354,14 @@ class PatchCore(AudioVADModel):
         sizes = list(getattr(self.feature_extractor, "block_sizes", []) or [variance.numel()])
         if sum(sizes) != variance.numel():
             raise RuntimeError(f"block sizes {sizes} do not add up to the {variance.numel()} feature channels")
+        weights = self.block_weights or [1.0] * len(sizes)
+        if len(weights) != len(sizes):
+            raise ValueError(f"{len(weights)} block weights for {len(sizes)} blocks")
+        weights = [w / sum(weights) * len(sizes) for w in weights]  # the default weights are all 1
         scale, start = [], 0
-        for size in sizes:
+        for size, weight in zip(sizes, weights):
             block_variance = float(variance[start:start + size].sum())
-            scale.append(torch.full((size,), 1.0 / max(block_variance, 1e-12) ** 0.5, dtype=torch.float64))
+            scale.append(torch.full((size,), (weight / max(block_variance, 1e-12)) ** 0.5, dtype=torch.float64))
             start += size
         self.block_scale = torch.cat(scale).float().to(self.device)
 

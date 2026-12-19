@@ -36,8 +36,11 @@ class BEATsDinomaly(VADModel):
         decoder_blocks: int = 8,
         distance: str = "cosine",
         checkpoint_decoder: bool = True,
+        dropout: float = 0.2,
     ) -> None:
         super().__init__()
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError(f"dropout must be in [0, 1), got {dropout}")
         if distance not in ("cosine", "l2"):
             raise ValueError(f"distance must be 'cosine' or 'l2', got {distance!r}")
         self.encoder = extractor
@@ -49,7 +52,9 @@ class BEATsDinomaly(VADModel):
         if dim is None:
             raise ValueError("The embedding size is not known: pass dim=")
         num_heads = num_heads or getattr(cfg, "encoder_attention_heads", 12)
-        self.bottleneck = nn.ModuleList([bMlp(dim, dim * 4, dim, drop=0.2)])
+        # the noisy bottleneck of Dinomaly: the dropout keeps the decoder from copying the encoder (0.2 in the paper)
+        self.dropout = float(dropout)
+        self.bottleneck = nn.ModuleList([bMlp(dim, dim * 4, dim, drop=self.dropout)])
         self.decoder = nn.ModuleList([
             VitBlock(dim=dim, num_heads=num_heads, mlp_ratio=4.0, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-8), attn_drop=0.0, attn=LinearAttention2)
             for _ in range(decoder_blocks)
